@@ -1,10 +1,8 @@
-//! Comparison and ordering trait implementations for [`SciDecimal`].
+//! Implementations of comparison and ordering traits and methods.
 
-use num_traits::{Float, Zero};
+use super::Dec128;
 
-use crate::{SciDecimal, SciNum};
-
-impl PartialEq for SciDecimal {
+impl<const UNCERTAIN: bool> PartialEq for Dec128<UNCERTAIN> {
     fn eq(&self, other: &Self) -> bool {
         // NaN is never equal to anything, even itself
         if self.is_nan() | other.is_nan() {
@@ -18,9 +16,9 @@ impl PartialEq for SciDecimal {
         } else if self.sign_bit() != other.sign_bit() {
             false
         // ∞ == ∞, -∞ == -∞, +∞ != -∞ but we already checked the signs are the same
-        } else if self.inf_bit() & other.inf_bit() {
+        } else if self.nonfinite_bit() & other.nonfinite_bit() {
             true
-        } else if self.inf_bit() | other.inf_bit() {
+        } else if self.nonfinite_bit() | other.nonfinite_bit() {
             false
         } else if self.exponent == other.exponent {
             self.significand == other.significand
@@ -48,7 +46,7 @@ impl PartialEq for SciDecimal {
     }
 }
 
-impl PartialOrd for SciDecimal {
+impl<const UNCERTAIN: bool> PartialOrd for Dec128<UNCERTAIN> {
     fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
         use std::cmp::Ordering;
 
@@ -82,7 +80,7 @@ impl PartialOrd for SciDecimal {
             });
         }
         // Infinities
-        match (self.inf_bit(), other.inf_bit()) {
+        match (self.nonfinite_bit(), other.nonfinite_bit()) {
             (true, true) => {
                 // Must be same sign because we already compared signs
                 return Some(Ordering::Equal);
@@ -134,6 +132,25 @@ impl PartialOrd for SciDecimal {
         } else {
             ordering
         })
+    }
+}
+
+/// Additional methods relating to comparison and ordering.
+impl<const UNCERTAIN: bool> Dec128<UNCERTAIN> {
+    /// Returns the maximum of the two numbers.
+    ///
+    /// If the two are equal, returns `self` (relevant for the uncertainty).
+    #[inline]
+    pub(crate) fn max(self, other: Self) -> Self {
+        if other > self { other } else { self }
+    }
+
+    /// Returns the minimum of the two numbers.
+    ///
+    /// If the two are equal, returns `self` (relevant for the uncertainty).
+    #[inline]
+    pub(crate) fn min(self, other: Self) -> Self {
+        if other < self { other } else { self }
     }
 }
 

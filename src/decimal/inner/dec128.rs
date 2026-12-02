@@ -1,17 +1,15 @@
-use std::{cmp::Ordering, ops::Neg};
-
-use num_traits::{Float, One, Zero};
+use std::{cmp::Ordering, num::FpCategory, ops::Neg};
 
 use crate::{RoundingMode, SciNum, rounding::cmp_tie};
 
-/// A decimal floating point number with an associated uncertainty.
+/// A decimal floating point number with or without an associated uncertainty.
 ///
 /// Represents a number of the form (_m_ ± _u_) × 10<sup><i>n</i></sup>.
 ///
 /// The design is intended to allow excellent compatibility with other numeric
 /// types and provide the precision of 64-bit formats while also propagating
 /// uncertainties across arithmetic operations.
-/// `SciDecimal` uses a 64-bit significand in binary integer format (providing
+/// `Dec128` uses a 64-bit significand in binary integer format (providing
 /// 16 decimal digits of precision) and a 16-bit signed exponent with the same
 /// range as `i16` (but represented as a 16-bit biased unsigned integer).
 /// As such, all values covered by the IEEE 754-2008 `binary64` (i.e. `f64`)
@@ -19,19 +17,29 @@ use crate::{RoundingMode, SciNum, rounding::cmp_tie};
 ///
 /// Rounding, formatting, and parsing methods are provided with a view to
 /// enabling typical scientific calculations.
+///
+/// The generic const allows compile-time monomorphization for decimal types with
+/// and without uncertainty, improving performance when only exact numbers are used.
 #[derive(Copy, Clone, Debug, serde_with::DeserializeFromStr, serde_with::SerializeDisplay)]
-pub struct SciDecimal {
-    pub(crate) significand: u64,
-    pub(crate) uncertainty: u32,
-    pub(crate) exponent: i16,
-    pub(crate) uncertainty_scale: i8, // This allows the uncertainty to have a different precision
+pub(crate) struct Dec128<const UNCERTAIN: bool> {
+    pub(super) significand: u64,
+    pub(super) uncertainty: u32,
+    pub(super) exponent: i16,
+    pub(super) uncertainty_scale: i8, // This allows the uncertainty to have a different precision
     /// Flag bits for sign as well as infinity and `NaN` values.
     ///
     /// Bit 0 is the sign bit (`1` is negative).
     ///
     /// Bits 1–3 are currently unused.
     ///
-    /// Bits 4–7 can currently have one of five bit patterns:
+    /// Bits 4–7 are flags for special values:
+    /// - Bit 4 is `1` if the uncertainty is non-finite.
+    /// - Bit 5 is `1` if the uncertainty is `NaN`.
+    /// - Bit 6 is `1` if the number is non-finite.
+    /// - Bit 7 is `1` if the number is `NaN`.
+    ///
+    /// When the number is `NaN` or ∞ the uncertainty is defined to be `NaN`. As such,
+    /// there are five valid bit patterns for bits 4–7:
     ///
     /// |  Bits  | Hex | Number | Uncertainty |
     /// | ------ | --- | ------ | ----------- |
@@ -41,15 +49,11 @@ pub struct SciDecimal {
     /// | `0111` | `7` |   ∞    |    `NaN`    |
     /// | `1111` | `F` | `NaN`  |    `NaN`    |
     ///
-    /// In this way, bit 7 can function as a boolean flag for the number being `NaN`,
-    /// and bit 5 a flag for the uncertainty being `NaN` – the patterns have been chosen
-    /// so as to match the fact that when the number is `NaN` or ∞ the uncertainty is
-    /// defined as being `NaN`.
+    /// This ensures only a single bit need be checked for most conditional statements.
     ///
-    /// While bits 6 and 4 do *not* function as flags for the number/uncertainty being
-    /// an infinity (because a `NaN` is not infinite but would have them set to 1), they
-    /// do function as flags for the number/uncertainty being *finite* (in an inverted
-    /// sense i.e. if bit 6 is 0, the number is finite, if it's 1, it's not).
+    /// It is important to note the difference between a "non-finite" number or
+    /// uncertainty, which includes `NaN`, and an infinite one, which refers to only +∞
+    /// and −∞.
     ///
     /// As both finite numbers and ∞ can be negative, `flags` will have one of
     /// 24 values, of which 16 are just different `NaN`s:
@@ -66,15 +70,17 @@ pub struct SciDecimal {
     /// | `71` |     −∞      |    `NaN`    |
     /// | `Fx` |    `NaN`    |    `NaN`    |
     ///
-    /// [`SciDecimal::NAN`] is defined with `flags: 0xFF` and zeros for all other fields.
-    pub(crate) flags: u8,
+    /// [`Dec128::NAN`] is defined with `flags: 0xFF` and zeros for all other fields.
+    pub(super) flags: u8,
 }
 
 /// Identity-related constants.
-impl SciDecimal {
+///
+/// See [`crate::decimal::inner::constants`] for additional constant definitions.
+impl<const UNCERTAIN: bool> Dec128<UNCERTAIN> {
     /// The maximum supported (unsigned) significand.
     ///
-    /// `SciDecimal` supports up to 16 decimal digits, matching the precision of the
+    /// `Dec128` supports up to 16 decimal digits, matching the precision of the
     /// IEEE 754 `decimal64` interchange format.
     pub const MAX_SIGNIFICAND: u64 = 10_u64.pow(16) - 1;
 
@@ -85,8 +91,8 @@ impl SciDecimal {
     pub const MAX_SIGNIFICAND_SIGNED: i64 = Self::MAX_SIGNIFICAND as i64;
 
     /// The lowest supported number.
-    pub const MIN: SciDecimal = SciDecimal {
-        significand: SciDecimal::MAX_SIGNIFICAND,
+    pub const MIN: Dec128<UNCERTAIN> = Dec128 {
+        significand: Self::MAX_SIGNIFICAND,
         uncertainty: 0,
         exponent: 0,
         uncertainty_scale: 0,
@@ -94,7 +100,7 @@ impl SciDecimal {
     };
 
     /// The smallest supported positive number.
-    pub const MIN_POSITIVE: SciDecimal = SciDecimal {
+    pub const MIN_POSITIVE: Dec128<UNCERTAIN> = Dec128 {
         significand: 1,
         uncertainty: 0,
         exponent: i16::MIN,
@@ -103,16 +109,16 @@ impl SciDecimal {
     };
 
     /// The highest supported number.
-    pub const MAX: SciDecimal = SciDecimal {
-        significand: SciDecimal::MAX_SIGNIFICAND,
+    pub const MAX: Dec128<UNCERTAIN> = Dec128 {
+        significand: Self::MAX_SIGNIFICAND,
         uncertainty: 0,
         exponent: i16::MAX,
         uncertainty_scale: 0,
         flags: 0x00,
     };
 
-    /// The `SciDecimal` representation of `NaN`, "not a number".
-    pub const NAN: SciDecimal = SciDecimal {
+    /// The representation of `NaN`, "not a number".
+    pub const NAN: Dec128<UNCERTAIN> = Dec128 {
         significand: 0,
         uncertainty: 0,
         exponent: 0,
@@ -120,8 +126,8 @@ impl SciDecimal {
         flags: 0xFF,
     };
 
-    /// The `SciDecimal` representation of positive infinity.
-    pub const INFINITY: SciDecimal = SciDecimal {
+    /// The representation of positive infinity.
+    pub const INFINITY: Dec128<UNCERTAIN> = Dec128 {
         significand: 0,
         uncertainty: 0,
         exponent: 0,
@@ -129,8 +135,8 @@ impl SciDecimal {
         flags: 0x70,
     };
 
-    /// The `SciDecimal` representation of negative infinity.
-    pub const NEG_INFINITY: SciDecimal = SciDecimal {
+    /// The representation of negative infinity.
+    pub const NEG_INFINITY: Dec128<UNCERTAIN> = Dec128 {
         significand: 0,
         uncertainty: 0,
         exponent: 0,
@@ -138,8 +144,8 @@ impl SciDecimal {
         flags: 0x71,
     };
 
-    /// The `SciDecimal` representation of (positive) zero.
-    pub const ZERO: SciDecimal = SciDecimal {
+    /// The representation of (positive) zero.
+    pub const ZERO: Dec128<UNCERTAIN> = Dec128 {
         significand: 0,
         uncertainty: 0,
         exponent: 0,
@@ -147,8 +153,8 @@ impl SciDecimal {
         flags: 0x00,
     };
 
-    /// The `SciDecimal` representation of negative zero.
-    pub const NEG_ZERO: SciDecimal = SciDecimal {
+    /// The representation of negative zero.
+    pub const NEG_ZERO: Dec128<UNCERTAIN> = Dec128 {
         significand: 0,
         uncertainty: 0,
         exponent: 0,
@@ -156,8 +162,8 @@ impl SciDecimal {
         flags: 0x01,
     };
 
-    /// The `SciDecimal` representation of one.
-    pub const ONE: SciDecimal = SciDecimal {
+    /// The representation of one.
+    pub const ONE: Dec128<UNCERTAIN> = Dec128 {
         significand: 1,
         uncertainty: 0,
         exponent: 0,
@@ -165,8 +171,8 @@ impl SciDecimal {
         flags: 0x00,
     };
 
-    /// The `SciDecimal` representation of minus one.
-    pub const NEG_ONE: SciDecimal = SciDecimal {
+    /// The representation of minus one.
+    pub const NEG_ONE: Dec128<UNCERTAIN> = Dec128 {
         significand: 1,
         uncertainty: 0,
         exponent: 0,
@@ -175,30 +181,48 @@ impl SciDecimal {
     };
 }
 
-/// Associated constructor functions.
-impl SciDecimal {
-    /// Creates an exact `SciDecimal` _x_ = _m_ × 10<sup>_n_</sup>,
-    /// where _m_ = `number` and _n_ = `exponent`.
+/// Other associated constructor functions.
+impl<const UNCERTAIN: bool> Dec128<UNCERTAIN> {
+    /// Creates a decimal, with or without an associated uncertainty, of the form
+    /// _x_ = (_m_ ± _u_) × 10<sup>_n_</sup>, where _m_ = `number`, _u_ = `uncertainty`,
+    /// and _n_ = `exponent`.
+    ///
+    /// This means the number of decimal places in the number and uncertainty will be
+    /// the same, but they will not necessarily have the same number of significand
+    /// figures.
+    ///
+    /// When creating a "certain" decimal (i.e. `UNCERTAIN` is `false`), a non-zero
+    /// uncertainty causes a panic in debug builds, but is silently ignored in release
+    /// builds.
     ///
     /// # Panics
     ///
     /// This function panics if the number has more than 16 significant figures
-    /// (i.e. is larger than [`SciDecimal::MAX_SIGNIFICAND`] = 2<sup>16</sup> − 1).
+    /// (i.e. is larger than [`SciDecimal::MAX_SIGNIFICAND`] = 2<sup>16</sup> − 1)
+    ///
+    /// This function panics in debug builds if `UNCERTAIN` is `false` and `uncertainty`
+    /// is anything other than zero.
     ///
     /// # Example
     ///
     /// ```
     /// # use scinum::SciDecimal;
     /// #
-    /// let n = SciDecimal::new(251, -3);
-    /// assert_eq!(n.to_string(), "0.251");
+    /// let n = SciDecimal::new_with_uncertainty(251, 3, -3);
+    /// assert_eq!(n.to_string(), "0.251(3)");
     /// ```
-    pub const fn new(number: i64, exponent: i16) -> Self {
+    const fn new(number: i64, uncertainty: u32, exponent: i16) -> Dec128<UNCERTAIN> {
+        let uncertainty = if !UNCERTAIN {
+            debug_assert!(uncertainty == 0);
+            0
+        } else {
+            uncertainty
+        };
         if number < Self::MIN_SIGNIFICAND_SIGNED || number > Self::MAX_SIGNIFICAND_SIGNED {
             panic!("`number` has too many significant figures for a significand!")
         }
-        Self {
-            uncertainty: 0,
+        Dec128 {
+            uncertainty,
             uncertainty_scale: 0,
             flags: number.is_negative() as u8,
             exponent,
@@ -206,12 +230,9 @@ impl SciDecimal {
         }
     }
 
-    /// Creates a `SciDecimal` _x_ = (_m_ ± _u_) × 10<sup>_n_</sup>,
-    /// where _m_ = `number`, _u_ = `uncertainty`, and _n_ = `exponent`.
-    ///
-    /// This means the number of decimal places in the number and uncertainty
-    /// will be the same in the created `SciDecimal`, but not necessarily the
-    /// same number of significand figures.
+    /// Creates a decimal that may or may not have an associated uncertainty, according
+    /// to the value of `UNCERTAIN`, but for which it is guaranteed that any uncertainty
+    /// is 0.
     ///
     /// # Panics
     ///
@@ -226,20 +247,11 @@ impl SciDecimal {
     /// let n = SciDecimal::new_with_uncertainty(251, 3, -3);
     /// assert_eq!(n.to_string(), "0.251(3)");
     /// ```
-    pub const fn new_with_uncertainty(number: i64, uncertainty: u32, exponent: i16) -> Self {
-        if number < Self::MIN_SIGNIFICAND_SIGNED || number > Self::MAX_SIGNIFICAND_SIGNED {
-            panic!("`number` has too many significant figures for a significand!")
-        }
-        Self {
-            uncertainty,
-            uncertainty_scale: 0,
-            flags: number.is_negative() as u8,
-            exponent,
-            significand: number.unsigned_abs(),
-        }
+    pub const fn new_exact(number: i64, exponent: i16) -> Dec128<UNCERTAIN> {
+        Dec128::new(number, 0, exponent)
     }
 
-    /// Creates a `SciDecimal`
+    /// Creates a decimal
     /// _x_ = (_i_ + (_f_ × 10<sup>−_p_</sup>) ± (_u_ × 10<sup>−_p_</sup>)) × 10<sup>_n_</sup>,
     /// where _i_ = `integer`, _f_ = `fraction`, _u_ = `uncertainty`, _p_ = `places`,
     /// and _n_ = `exponent`.
@@ -250,6 +262,10 @@ impl SciDecimal {
     ///  _p_ = 3, _n_ = 6; `places` (_p_) is thus the number of decimal places of the
     /// number as written.
     ///
+    /// When creating a "certain" decimal (i.e. `UNCERTAIN` is `false`), a non-zero
+    /// uncertainty causes a panic in debug builds, but is silently ignored in release
+    /// builds.
+    ///
     /// Note that this function does *not* panic if `fraction` has fewer digits than
     /// `places`, the result will just be surprising, as the excess digits will
     /// contribute to the integer part of the number.
@@ -259,6 +275,9 @@ impl SciDecimal {
     /// This function panics if the overall significand has more than 16 significant
     /// figures i.e if
     /// abs(_i_ + (_f_ × 10<sup>−_p_</sup>) > [`SciDecimal::MAX_SIGNIFICAND`].
+    ///
+    /// This function panics in debug builds if `UNCERTAIN` is `false` and `uncertainty`
+    /// is anything other than zero.
     ///
     /// # Example
     ///
@@ -285,7 +304,7 @@ impl SciDecimal {
     /// assert_eq!(n.to_string(), "0.251(13)");
     /// let n = SciDecimal::from_scientific_parts(2, 00, 3, 2, -2);
     /// assert_eq!(n.to_string(), "0.0200(3)");
-    /// let n = SciDecimal::from_scientific_parts(1, 48, 3, 6, 6);
+    /// let n = SciDecimal::from_scientific_parts(1, 48, 6, 3, 6);
     /// assert_eq!(n.to_string(), "1.048(6)e6");
     /// // A possibly surprising result:
     /// let n = SciDecimal::from_scientific_parts(2, 51, 0, 0, 0);
@@ -298,6 +317,12 @@ impl SciDecimal {
         places: u8,
         exponent: i16,
     ) -> Self {
+        let uncertainty = if !UNCERTAIN {
+            debug_assert!(uncertainty == 0);
+            0
+        } else {
+            uncertainty
+        };
         let unsigned_integer = integer.unsigned_abs() as u64;
         // Result is (i + (f * 10^-p)) * 10^n
         // We need to collect i and f into a single integer significand, which
@@ -320,58 +345,115 @@ impl SciDecimal {
     }
 }
 
+impl Dec128<false> {
+    /// Creates a decimal without an associated uncertainty, of the form
+    /// _x_ = _m_ × 10<sup>_n_</sup>, where _m_ = `number` and _n_ = `exponent`.
+    ///
+    /// # Panics
+    ///
+    /// This function panics if the number has more than 16 significant figures
+    /// (i.e. is larger than [`Self::MAX_SIGNIFICAND`] = 2<sup>16</sup> − 1).
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// # use scinum::SciDecimal;
+    /// #
+    /// let n = SciDecimal::new(251, -3);
+    /// assert_eq!(n.to_string(), "0.251");
+    /// ```
+    pub const fn new_certain(number: i64, exponent: i16) -> Dec128<false> {
+        Dec128::new(number, 0, exponent)
+    }
+}
+
+impl Dec128<true> {
+    /// Creates a decimal with an associated uncertainty, (which may be 0), of the form
+    /// _x_ = (_m_ ± _u_) × 10<sup>_n_</sup>, where _m_ = `number`, _u_ = `uncertainty`,
+    /// and _n_ = `exponent`.
+    ///
+    /// This means the number of decimal places in the number and uncertainty will be
+    /// the same, but they will not necessarily have the same number of significand
+    /// figures.
+    ///
+    /// # Panics
+    ///
+    /// This function panics if the number has more than 16 significant figures
+    /// (i.e. is larger than [`SciDecimal::MAX_SIGNIFICAND`] = 2<sup>16</sup> − 1)
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// # use scinum::SciDecimal;
+    /// #
+    /// let n = SciDecimal::new_with_uncertainty(251, 3, -3);
+    /// assert_eq!(n.to_string(), "0.251(3)");
+    /// ```
+    pub const fn new_uncertain(number: i64, uncertainty: u32, exponent: i16) -> Dec128<true> {
+        Dec128::new(number, uncertainty, exponent)
+    }
+}
+
 /// Methods for obtaining parts of the contained data.
-impl SciDecimal {
-    /// Returns the `NaN` bit; `true` means the `SciDecimal` must be a `NaN`.
+impl<const UNCERTAIN: bool> Dec128<UNCERTAIN> {
+    /// Returns the value of the `NaN` bit; `true` means the decimal must be a `NaN`.
     #[inline]
     pub(crate) fn nan_bit(&self) -> bool {
         self.flags & 0b1000_0000 != 0
     }
 
-    /// Returns the infinity bit; `true` may mean the `SciDecimal` is +∞ or −∞, but it
-    /// may also be a `NaN`; on the other hand, `false` means the `SciDecimal` is
-    /// definitely finite.
+    /// Returns the value of the non-finite bit; `true` means the decimal is +∞, −∞, or
+    /// a `NaN`; on the other hand, `false` means the decimal is definitely finite.
     #[inline]
-    pub(crate) fn inf_bit(&self) -> bool {
+    pub(crate) fn nonfinite_bit(&self) -> bool {
         self.flags & 0b0100_0000 != 0
     }
 
-    /// Returns the sign bit; `true` means the `SciDecimal` is negative (unless it is a
-    /// `NaN`).
+    /// Returns the value of the sign bit; `true` means the decimal is negative (unless
+    /// it is a `NaN`).
     ///
     /// Corresponds to _s_ in the representation of the number as
     /// (−1)<sup>_s_</sup> × _m_ × 10<sup>_n_</sup>`.
     ///
-    /// Note that the current stored value of the sign bit is returned even when
-    /// the number is a `NaN` (and the value of the sign therefore moot).
+    /// Note that the current stored value of the sign bit is returned even when the
+    /// number is a `NaN` (and the value of the sign therefore moot).
     #[inline]
     pub fn sign_bit(&self) -> bool {
         (self.flags & 0b0000_0001) != 0
     }
 
-    /// Returns the unsigned significand _m_ of the number when represented with
-    /// _m_ as an integer.
+    #[inline]
+    pub fn signum(self) -> Self {
+        if self.is_nan() {
+            Self::NAN
+        } else if self.sign_bit() {
+            Self::NEG_ONE
+        } else {
+            Self::ONE
+        }
+    }
+
+    /// Returns the unsigned significand _m_ of the number when represented with _m_ as
+    /// an integer.
     ///
     /// Corresponds to _m_ in the representation of the number as
     /// (−1)<sup>_s_</sup> × _m_ × 10<sup>_n_</sup>`.
     ///
-    /// Note that the current stored value of the significand is returned even
-    /// when the number is not finite (and the value of the significand therefore
-    /// moot).
+    /// Note that the current stored value of the significand is returned even when the
+    /// number is not finite (and the value of the significand therefore moot).
     #[inline]
     pub fn significand(&self) -> u64 {
         self.significand
     }
 
-    /// Returns the signed significand _m_ of the number when represented with
-    /// _m_ as an integer.
+    /// Returns the signed significand _m_ of the number when represented with _m_ as an
+    /// integer.
     ///
-    /// Corresponds to (−1)<sup>_s_</sup> × _m_ in the representation
-    /// of the number as (−1)<sup>_s_</sup> × _m_ × 10<sup>_n_</sup>`.
+    /// Corresponds to (−1)<sup>_s_</sup> × _m_ in the representation of the number as
+    /// (−1)<sup>_s_</sup> × _m_ × 10<sup>_n_</sup>`.
     ///
-    /// Note that the current stored value of the significand is returned even
-    /// when the number is not finite (and the value of the significand therefore
-    /// moot).
+    /// Note that the current stored value of the significand is returned even when the
+    /// number is not finite (and the value of the significand therefore moot).
     #[inline]
     pub fn signed_significand(&self) -> i64 {
         if self.sign_bit() {
@@ -381,17 +463,70 @@ impl SciDecimal {
         }
     }
 
-    /// Returns the exponent _n_ of the number when represented with _m_ as an
-    /// integer.
+    /// Returns the exponent _n_ of the number when represented with _m_ as an integer.
     ///
-    /// Corresponds to `n` in the representation of the number
-    /// as (−1)<sup>_s_</sup> × _m_ × 10<sup>_n_</sup>`.
+    /// Corresponds to `n` in the representation of the number as
+    /// (−1)<sup>_s_</sup> × _m_ × 10<sup>_n_</sup>`.
     ///
-    /// Note that the current stored value of the exponent is returned even when
-    /// the number is not finite (and the value of the exponent therefore moot).
+    /// Note that the current stored value of the exponent is returned even when the
+    /// number is not finite (and the value of the exponent therefore moot).
     #[inline]
     pub fn exponent(&self) -> i16 {
         self.exponent
+    }
+
+    /// Returns the number without its uncertainty.
+    #[inline]
+    pub fn number(&self) -> Dec128<false> {
+        self.into_certain()
+        // Set uncertainty NaN/inf flags to 1 to uphold invariant
+        //flags: self.flags | 0b0011_0000,
+    }
+
+    /// Returns the absolute uncertainty.
+    ///
+    /// The uncertainty is always positive.
+    ///
+    /// # Special values
+    ///
+    /// - ±0 → the actual uncertainty (0 ± 3 is perfectly valid, for example)
+    ///
+    /// - ±∞ → ∞
+    ///
+    /// - `NaN` → `NaN`
+    #[inline]
+    pub fn uncertainty(&self) -> Dec128<false> {
+        if self.uncertainty_is_nan() {
+            Dec128::NAN
+        } else if self.uncertainty_is_infinite() {
+            Dec128::INFINITY
+        } else if !UNCERTAIN {
+            Dec128::ZERO
+        } else {
+            Dec128 {
+                uncertainty: 0,
+                uncertainty_scale: 0,
+                flags: 0x00,
+                exponent: self.exponent + self.uncertainty_scale as i16,
+                significand: self.uncertainty.into(),
+            }
+        }
+    }
+
+    /// Returns the relative uncertainty.
+    ///
+    /// The relative uncertainty is always positive.
+    ///
+    /// # Special values
+    ///
+    /// - ±0 → ∞
+    ///
+    /// - ±∞ → `NaN`
+    ///
+    /// - `NaN` → `NaN`
+    #[inline]
+    pub fn relative_uncertainty(&self) -> Dec128<false> {
+        self.uncertainty() / self.number().abs()
     }
 
     /// Returns a tuple of `(integer, fraction, uncertainty, places, exponent)`, that
@@ -445,7 +580,7 @@ impl SciDecimal {
 }
 
 /// Methods testing predicates.
-impl SciDecimal {
+impl<const UNCERTAIN: bool> Dec128<UNCERTAIN> {
     /// Returns `true` if the number is `NaN` and `false` otherwise.
     #[inline]
     pub fn is_nan(self) -> bool {
@@ -469,10 +604,59 @@ impl SciDecimal {
         self.flags & 0b0100_0000 == 0
     }
 
+    /// Returns true if the `SciDecimal` is equal to zero, regardless of any
+    /// uncertainty.
+    #[inline]
+    pub fn is_zero(&self) -> bool {
+        if !self.is_finite() {
+            false
+        } else {
+            self.significand == 0
+        }
+    }
+
     /// Returns `true` if the number is neither zero, infinite, or `NaN`.
     #[inline]
     pub fn is_normal(self) -> bool {
         self.is_finite() && self.significand != 0
+    }
+
+    /// Returns `true` if the uncertainty is equal to zero.
+    ///
+    /// Note the difference in behaviour between this and [`is_certain`]: a `Dec128` is
+    /// "certain" or "uncertain" depending on whether or not it tracks uncertainty,
+    /// whereas it is "exact" or "inexact" according to the actual value of the
+    /// uncertainty.
+    ///
+    /// A `Dec128` may be "uncertain" and yet "exact", if the tracked uncertainty is
+    /// zero, and it can be "certain" yet "inexact", as `NaN` and infinities always
+    /// have an uncertainty of `NaN`.
+    ///
+    /// # Special values
+    ///
+    /// - ±0 → `true` or `false` according to the actual uncertainty
+    ///
+    /// - ±∞ → `false`
+    ///
+    /// - `NaN` → `false`
+    #[inline]
+    pub fn is_exact(&self) -> bool {
+        self.uncertainty_is_zero()
+    }
+
+    /// Returns `false` if the decimal does not track uncertainty.
+    ///
+    /// Note the difference in behaviour between this and [`is_exact`]: a `Dec128` is
+    /// "certain" or "uncertain" depending on whether or not it tracks uncertainty,
+    /// whereas it is "exact" or "inexact" according to the actual value of the
+    /// uncertainty.
+    ///
+    /// A `Dec128` may be "uncertain" and yet "exact", if the tracked uncertainty is
+    /// zero, and it can be "certain" yet "inexact", as `NaN` and infinities always
+    /// have an uncertainty of `NaN`.
+    #[inline]
+    pub fn is_certain(&self) -> bool {
+        !UNCERTAIN
     }
 
     /// Returns `true` if the uncertainty is `NaN` and `false` otherwise.
@@ -504,10 +688,35 @@ impl SciDecimal {
     pub fn uncertainty_is_normal(self) -> bool {
         self.uncertainty_is_finite() && self.uncertainty != 0
     }
+
+    /// Returns `true` if the uncertainty is equal to zero.
+    #[inline]
+    pub fn uncertainty_is_zero(&self) -> bool {
+        if !self.is_finite() {
+            false
+        } else {
+            self.uncertainty == 0
+        }
+    }
+
+    /// Returns the floating point category of the number. If only one property is going
+    /// to be tested, it is generally faster to use the specific predicate instead.
+    #[inline]
+    pub fn classify(self) -> FpCategory {
+        if self.nan_bit() {
+            FpCategory::Nan
+        } else if self.nonfinite_bit() {
+            FpCategory::Infinite
+        } else if self.significand == 0 {
+            FpCategory::Zero
+        } else {
+            FpCategory::Normal
+        }
+    }
 }
 
 /// Methods for setting flag patterns.
-impl SciDecimal {
+impl<const UNCERTAIN: bool> Dec128<UNCERTAIN> {
     #[inline]
     pub(crate) fn set_nan(&mut self) {
         // Bits 4-7 must be 1, that's an invariant we commit to
@@ -523,6 +732,16 @@ impl SciDecimal {
     }
 
     #[inline]
+    pub(crate) fn set_neg(&mut self) {
+        self.flags = self.flags | 0x01
+    }
+
+    #[inline]
+    pub(crate) fn set_pos(&mut self) {
+        self.flags = self.flags & !0x01
+    }
+
+    #[inline]
     pub(crate) fn set_uncertainty_nan(&mut self) {
         // Bit 4 must also be 1 when the uncertainty is NaN, that's an invariant
         self.flags = self.flags | 0x30
@@ -533,224 +752,83 @@ impl SciDecimal {
         self.flags = self.flags | 0x10
     }
 
+    /// Computes the absolute value of the decimal. Returns Float::nan() if the number is Float::nan().
     #[inline]
-    pub(crate) fn set_neg(&mut self) {
-        self.flags = self.flags | 0x01
-    }
-
-    #[inline]
-    pub(crate) fn set_pos(&mut self) {
-        self.flags = self.flags & !0x01
-    }
-}
-
-/// Methods for precision, figures, and rounding that aren't part of the `SciNum`
-/// implementation.
-impl SciDecimal {
-    /// Increases the precision of the number by adding `sf` additional
-    /// significant zeros to the significand.
-    ///
-    /// This is equivalent to decreasing the exponent by `sf`.
-    ///
-    /// The uncertainty of the `SciDecimal` is left unchanged.
-    ///
-    /// # Panics
-    ///
-    /// This function panics if the increase would result in `significand`,
-    /// `exponent`, or `uncertainty_scale` exceeding their maximum values.
-    /// The arithmetic operations used are the strict ones i.e. they panic on
-    /// overflow, regardless of whether overflow checks are enabled.
-    pub fn increase_precision(mut self, sf: u8) -> Self {
-        if !self.is_finite() {
-            todo!("Special values are not yet handled correctly by this method!")
-        }
-        for _ in 0..sf {
-            self.significand = self.significand.strict_mul(10);
-            // Check that it's not larger than allowed (16 sf)
-            if self.significand > Self::MAX_SIGNIFICAND {
-                panic!("Maximum precision (16 sf) exceeded!")
-            }
-            // Exponent is now too large
-            self.exponent = self.exponent.strict_sub(1);
-            // Uncertainty is now too small
-            if !self.is_exact() {
-                self.uncertainty_scale = self.uncertainty_scale.strict_add(1);
-            };
-        }
-        self
-    }
-
-    /// Increases the precision of the number by adding `sf` additional
-    /// significant zeros to the significand, without panicking.
-    ///
-    /// This is equivalent to decreasing the exponent by `sf`.
-    ///
-    /// The uncertainty of the `SciDecimal` is left unchanged.
-    pub fn increase_precision_checked(mut self, sf: u8) -> Option<Self> {
-        if !self.is_normal() {
-            todo!("Special values are not yet handled correctly by this method!")
-        }
-        for _ in 0..sf {
-            self.significand = self.significand.checked_mul(10)?;
-            // Also check that it's not larger than allowed (16 sf)
-            if self.significand > Self::MAX_SIGNIFICAND {
-                return None;
-            }
-            // Exponent is now too large
-            self.exponent = self.exponent.checked_sub(1)?;
-            // Uncertainty is now too small
-            if !self.is_exact() {
-                match self.uncertainty_scale.checked_add(1) {
-                    Some(s) => self.uncertainty_scale = s,
-                    None => {
-                        // In the rare case that we can't increase the uncertainty
-                        // scale we increase the uncertainty significand instead
-                        self.uncertainty = self.uncertainty.checked_mul(10)?;
-                    }
-                }
-            };
-        }
-        Some(self)
-    }
-
-    /// Increases the precision of the number by adding `sf` additional
-    /// significant zeros to the significand, permitting values for the
-    /// significand greater than `SciDecimal::MAX_SIGNIFICAND` and up to `u64::MAX`.
-    ///
-    /// This is equivalent to decreasing the exponent by `sf`.
-    ///
-    /// The uncertainty of the `SciDecimal` is left unchanged.
-    ///
-    /// # Panics
-    ///
-    /// This function panics if the increase would result in `significand`
-    /// exceeding `u64::MAX` or in `exponent` or `uncertainty_scale` exceeding
-    /// their maximum values.
-    /// The arithmetic operations used are the strict ones i.e. they panic on
-    /// overflow, regardless of whether overflow checks are enabled.
-    #[allow(unused)]
-    pub(crate) fn increase_precision_unbounded(mut self, sf: u8) -> Self {
-        if !self.is_normal() {
-            todo!("Special values are not yet handled correctly by this method!")
-        }
-        for _ in 0..sf {
-            self.significand = self.significand.strict_mul(10);
-            // But explicitly *don't* check if it exceeds 16 sf!
-            // Exponent is now too large
-            self.exponent = self.exponent.strict_sub(1);
-            // Uncertainty is now too small
-            if !self.is_exact() {
-                self.uncertainty_scale = self.uncertainty_scale.strict_add(1);
-            };
-        }
-        self
-    }
-
-    /// Increases the precision of the number by adding `sf` additional
-    /// significant zeros to the significand, without panicking, permitting
-    /// values for the significand greater than `SciDecimal::MAX_SIGNIFICAND`
-    /// and up to `u64::MAX`.
-    ///
-    /// This is equivalent to decreasing the exponent by `sf`.
-    ///
-    /// The uncertainty of the `SciDecimal` is left unchanged.
-    pub(crate) fn increase_precision_unbounded_checked(mut self, sf: u8) -> Option<Self> {
-        if !self.is_normal() {
-            todo!("Special values are not yet handled correctly by this method!")
-        }
-        for _ in 0..sf {
-            self.significand = self.significand.checked_mul(10)?;
-            // But explicitly *don't* check if it exceeds 16 sf!
-            // Exponent is now too large
-            self.exponent = self.exponent.checked_sub(1)?;
-            // Uncertainty is now too small
-            if !self.is_exact() {
-                match self.uncertainty_scale.checked_add(1) {
-                    Some(s) => self.uncertainty_scale = s,
-                    None => {
-                        // In the rare case that we can't increase the uncertainty
-                        // scale we increase the uncertainty significand instead
-                        self.uncertainty = self.uncertainty.checked_mul(10)?;
-                    }
-                }
-            };
-        }
-        Some(self)
-    }
-}
-
-impl SciNum for SciDecimal {
-    type Number = SciDecimal;
-
-    const ZERO: SciDecimal = SciDecimal::ZERO;
-
-    const ONE: SciDecimal = SciDecimal::ONE;
-
-    #[inline]
-    fn number(&self) -> Self {
-        if self.is_finite() {
-            Self {
-                uncertainty: 0,
-                uncertainty_scale: 0,
-                ..*self
-            }
-        } else {
-            // Set uncertainty NaN/inf flags to 1 to uphold invariant
-            Self {
-                uncertainty: 0,
-                uncertainty_scale: 0,
-                flags: self.flags | 0b0011_0000,
-                ..*self
-            }
-        }
-    }
-
-    /// Returns the absolute uncertainty as an exact `SciDecimal`.
-    ///
-    /// The uncertainty is always positive.
-    ///
-    /// # Special values
-    ///
-    /// - ±0 → the actual uncertainty (0 ± 3 is perfectly valid, for example)
-    ///
-    /// - ±∞ → ∞
-    ///
-    /// - `NaN` → `NaN`
-    #[inline]
-    fn uncertainty(&self) -> Self {
-        if self.uncertainty_is_nan() {
+    pub fn abs(self) -> Self {
+        if self.is_nan() {
             Self::NAN
-        } else if self.uncertainty_is_infinite() {
-            Self::INFINITY
         } else {
-            Self {
+            let mut x = self.to_owned();
+            x.set_pos();
+            x
+        }
+    }
+}
+
+/// Methods for changing the uncertainty.
+impl<const UNCERTAIN: bool> Dec128<UNCERTAIN> {
+    /// Adapts the decimal so that its value of `UNCERTAIN` matches the target.
+    ///
+    /// If the input already has the appropriate value of `UNCERTAIN`, it is unchanged.
+    ///
+    /// If the input is `NaN` or an infinity, the bit pattern is always kept unchanged.
+    ///
+    /// Otherwise:
+    /// - when going from certain to uncertain, the uncertainty of the result will be 0
+    /// - when going from uncertain to certain, the uncertainty will be discarded
+    #[inline]
+    pub fn into_generic<const U: bool>(self) -> Dec128<U> {
+        if U | !self.is_finite() {
+            // Bit patterns of `NaN` and infinities always remain unchanged regardless
+            // Then:
+            // - if U & UNCERTAIN, no need to convert anything
+            // - if U & !UNCERTAIN, we keep the zero uncertainty
+            Dec128 {
+                uncertainty: self.uncertainty,
+                uncertainty_scale: self.uncertainty_scale,
+                significand: self.significand,
+                exponent: self.exponent,
+                flags: self.flags,
+            }
+        } else {
+            // - if !U & !UNCERTAIN, no need to convert anything
+            // - if !U & UNCERTAIN, we discard the uncertainty
+            Dec128 {
                 uncertainty: 0,
                 uncertainty_scale: 0,
-                flags: 0x00,
-                exponent: self.exponent + self.uncertainty_scale as i16,
-                significand: self.uncertainty.into(),
+                significand: self.significand,
+                exponent: self.exponent,
+                flags: self.flags,
             }
         }
     }
 
-    /// Returns the relative uncertainty as an exact `SciDecimal`.
+    /// Returns the corresponding `Dec128` with `UNCERTAIN = false`, converting if
+    /// necessary, and discarding any uncertainty.
     ///
-    /// The relative uncertainty is always positive.
-    ///
-    /// # Special values
-    ///
-    /// - ±0 → ∞
-    ///
-    /// - ±∞ → `NaN`
-    ///
-    /// - `NaN` → `NaN`
+    /// The bit patterns of `NaN` and infinities remain unchanged.
     #[inline]
-    fn relative_uncertainty(&self) -> Self {
-        self.uncertainty() / self.number().abs()
+    pub fn into_certain(self) -> Dec128<false> {
+        self.into_generic()
     }
 
-    /// Creates a new `SciDecimal` with the same number but the provided
-    /// uncertainty.
+    /// Returns the corresponding `Dec128` with `UNCERTAIN = true`, converting if
+    /// necessary.
+    ///
+    /// If the number is `NaN` or an infinity, the uncertainty will be `NaN`.
+    /// Otherwise, the result will be exact, with an uncertainty of 0.
+    #[inline]
+    pub fn into_uncertain(self) -> Dec128<true> {
+        self.into_generic()
+    }
+
+    /// Returns a decimal with the same number but the provided uncertainty.
+    ///
+    /// If the number is `NaN` or an infinity, the uncertainty will be `NaN`, as
+    /// it is always `NaN` by definition.
+    ///
+    /// If `self` has `UNCERTAIN = false`, the result will be exact for all finite
+    /// inputs, with an uncertainty of 0.
     ///
     /// If the uncertainty has a significand greater than `u32::MAX` (i.e. more
     /// than ~9 significant figures), it is first truncated to 9 s.f.
@@ -764,7 +842,10 @@ impl SciNum for SciDecimal {
     /// assert_eq!(n.to_string(), "0.251(3)");
     /// assert_eq!(n, SciDecimal::new_with_uncertainty(251, 3, -3));
     #[inline]
-    fn with_uncertainty(mut self, uncertainty: Self) -> Self {
+    pub fn with_uncertainty(mut self, uncertainty: Dec128<false>) -> Dec128<true> {
+        if !UNCERTAIN | !self.is_finite() {
+            return self.into_uncertain();
+        }
         if uncertainty.is_nan() {
             self.set_uncertainty_nan();
         } else if uncertainty.is_infinite() {
@@ -786,450 +867,8 @@ impl SciNum for SciDecimal {
                 .try_into()
                 .expect("Already made sure that this is not greater than `u32::MAX`");
         }
-        self
+        self.into_uncertain()
     }
-
-    /// Returns `true` if the `SciDecimal` has an uncertainty of zero.
-    ///
-    /// # Special values
-    ///
-    /// - ±0 → `true` or `false` according to the actual uncertainty
-    ///
-    /// - ±∞ → `false`
-    ///
-    /// - `NaN` → `false`
-    #[inline]
-    fn is_exact(&self) -> bool {
-        // We could just do self.uncertainty().is_zero() but faster if we avoid
-        // creating a new SciDecimal
-        if self.is_nan() | self.inf_bit() {
-            false
-        } else {
-            self.uncertainty == 0
-        }
-    }
-
-    /// Returns the scale of the least significant place.
-    ///
-    /// For example:
-    /// - 0.02 returns -2
-    /// - 0.020 returns -3
-    /// - 2 returns 0
-    /// - 200 returns 2 or 1 or 0, depending on the precision of the number
-    #[inline]
-    fn precision(&self) -> i16 {
-        if !self.is_normal() {
-            todo!("Special values are not yet handled correctly by this method!")
-        }
-        self.exponent
-    }
-
-    /// Returns the scale of the most significant place.
-    ///
-    /// This is equivalent to the exponent _n_ of the number when represented with
-    /// normalized notation i.e. with 10 > _m_ >= 1.
-    ///
-    /// For example:
-    /// - 0.02 returns -2
-    /// - 0.025 returns -2
-    /// - 0.020 returns -2
-    /// - 2 returns 0
-    /// - 321 returns 2
-    #[inline]
-    fn precision_most_significant_fig(&self) -> i16 {
-        if !self.is_normal() {
-            todo!("Special values are not yet handled correctly by this method!")
-        }
-        self.exponent + (i16::from(self.sf()) - 1)
-    }
-
-    /// Returns the scale of the least significant place of the uncertainty.
-    fn precision_uncertainty(&self) -> Option<i16> {
-        if !self.is_normal() {
-            todo!("Special values are not yet handled correctly by this method!")
-        }
-        if self.is_exact() {
-            None
-        } else {
-            Some(self.exponent + self.uncertainty_scale as i16)
-        }
-    }
-
-    #[inline]
-    fn dp(&self) -> u16 {
-        if !self.is_normal() {
-            todo!("Special values are not yet handled correctly by this method!")
-        }
-        if self.precision() >= 0 {
-            0
-        } else {
-            self.precision().unsigned_abs()
-        }
-    }
-
-    #[inline]
-    fn sf(&self) -> u8 {
-        if !self.is_finite() {
-            todo!("Special values are not yet handled correctly by this method!")
-        }
-        if let Some(log) = self.significand.checked_ilog10() {
-            log as u8 + 1
-        } else {
-            0
-        }
-    }
-
-    #[inline]
-    fn sf_uncertainty(&self) -> u8 {
-        if !self.is_normal() {
-            todo!("Special values are not yet handled correctly by this method!")
-        }
-        if let Some(log) = self.uncertainty.checked_ilog10() {
-            log as u8 + 1
-        } else {
-            0
-        }
-    }
-
-    fn round_precision(self, prec: i16, mode: RoundingMode) -> Self {
-        if !self.is_normal() {
-            todo!("Special values are not yet handled correctly by this method!")
-        }
-        if self.exponent == prec {
-            return self;
-        }
-        let mut new = self;
-        let current_prec = new.exponent;
-        if prec < current_prec {
-            // Simply add zeros to fulfil request
-            new = new.increase_precision(
-                (current_prec - prec)
-                    .try_into()
-                    .expect("Requested change in precision must be less than 256 places/figures!"),
-            );
-        } else {
-            // Decrease precision while following the specified rounding mode
-            let shifted = prec - current_prec; // Places to remove, will be a positive number
-            let divisor = 10_u64.pow(shifted as u32);
-            let mut new_sig = self.significand / divisor;
-            let removed_digits = self.significand % divisor;
-            if removed_digits == 0 {
-                // No rounding to be done, we only removed significant zeros
-            } else {
-                match mode {
-                    RoundingMode::HalfUp => match cmp_tie(removed_digits) {
-                        Ordering::Less => {}
-                        Ordering::Equal => new_sig += 1,
-                        Ordering::Greater => new_sig += 1,
-                    },
-                    RoundingMode::HalfDown => match cmp_tie(removed_digits) {
-                        Ordering::Less => {}
-                        Ordering::Equal => {}
-                        Ordering::Greater => new_sig += 1,
-                    },
-                    RoundingMode::HalfEven => match cmp_tie(removed_digits) {
-                        Ordering::Less => {}
-                        Ordering::Equal => {
-                            if !new_sig.is_multiple_of(2) {
-                                new_sig += 1;
-                            }
-                        }
-                        Ordering::Greater => new_sig += 1,
-                    },
-                    RoundingMode::Up => new_sig += 1,
-                    RoundingMode::Down => {}
-                    RoundingMode::Ceiling => {
-                        if !new.sign_bit() {
-                            new_sig += 1
-                        }
-                    }
-                    RoundingMode::Floor => {
-                        if new.sign_bit() {
-                            new_sig += 1
-                        }
-                    }
-                }
-            }
-            new.significand = new_sig;
-            new.exponent = prec;
-            if !new.is_exact() {
-                new.uncertainty_scale -= shifted as i8;
-            }
-        }
-        new
-    }
-
-    #[inline]
-    fn round_dp(self, dp: u16, mode: RoundingMode) -> Self {
-        let desired_prec = (dp as i16).neg();
-        self.round_precision(desired_prec, mode)
-    }
-
-    #[inline]
-    fn round_sf(self, sf: u8, mode: RoundingMode) -> Self {
-        let current_sf = self.sf(); // e.g. 3
-        let prec_change = (current_sf as i16) - (sf as i16); // 3 - 1 = 2
-        let desired_prec = self.precision() + prec_change;
-        self.round_precision(desired_prec, mode)
-    }
-
-    #[inline]
-    fn round_match_uncertainty(self, mode: RoundingMode) -> Self {
-        if self.is_exact() {
-            self
-        } else {
-            self.round_precision(self.precision_uncertainty().unwrap(), mode)
-        }
-    }
-
-    #[inline]
-    fn round_match_uncertainty_sf(self, sf: u8, mode: RoundingMode) -> Self {
-        if self.is_exact() {
-            self
-        } else {
-            self.with_uncertainty(self.uncertainty().round_sf(sf, mode))
-                .round_match_uncertainty(mode)
-        }
-    }
-
-    #[inline]
-    fn round_uncertainty_precision(self, prec: i16, mode: RoundingMode) -> Self {
-        if self.is_exact() {
-            self
-        } else {
-            self.with_uncertainty(self.uncertainty().round_precision(prec, mode))
-        }
-    }
-
-    #[inline]
-    fn round_uncertainty_dp(self, dp: u16, mode: RoundingMode) -> Self {
-        if self.is_exact() {
-            self
-        } else {
-            self.with_uncertainty(self.uncertainty().round_dp(dp, mode))
-        }
-    }
-
-    #[inline]
-    fn round_uncertainty_sf(self, sf: u8, mode: RoundingMode) -> Self {
-        if self.is_exact() {
-            self
-        } else {
-            self.with_uncertainty(self.uncertainty().round_sf(sf, mode))
-        }
-    }
-
-    #[inline]
-    fn round_uncertainty_match_number(self, mode: RoundingMode) -> Self {
-        if self.is_exact() {
-            self
-        } else {
-            self.with_uncertainty(self.uncertainty().round_precision(self.precision(), mode))
-        }
-    }
-
-    fn trunc_sf(mut self, sf: u8) -> Self {
-        if !self.is_normal() {
-            todo!("Special values are not yet handled correctly by this method!")
-        }
-        if self.sf() < sf {
-            panic!()
-        };
-        while self.sf() > sf {
-            self.significand /= 10;
-            // Exponent is now too small
-            self.exponent += 1;
-            // Uncertainty is now too large
-            if !self.is_exact() {
-                self.uncertainty_scale -= 1;
-            };
-        }
-        self
-    }
-}
-
-impl Zero for SciDecimal {
-    #[inline]
-    fn zero() -> Self {
-        Self::ZERO
-    }
-
-    /// Returns true if the `SciDecimal` is equal to zero, regardless of any
-    /// uncertainty.
-    #[inline]
-    fn is_zero(&self) -> bool {
-        if self.is_nan() | self.inf_bit() {
-            false
-        } else {
-            self.significand == 0
-        }
-    }
-}
-
-impl One for SciDecimal {
-    #[inline]
-    fn one() -> Self {
-        Self::ONE
-    }
-}
-
-/// Additional constants.
-#[allow(dead_code)]
-impl SciDecimal {
-    // TODO Add more of the constants that f64 has https://doc.rust-lang.org/std/f64/consts/index.html
-
-    /// The `SciDecimal` representation of two.
-    pub const TWO: SciDecimal = SciDecimal {
-        uncertainty: 0,
-        uncertainty_scale: 0,
-        flags: 0x00,
-        exponent: 0,
-        significand: 2,
-    };
-
-    /// The mathematical constant *π*.
-    pub const PI: SciDecimal = SciDecimal {
-        uncertainty: 0,
-        uncertainty_scale: 0,
-        flags: 0x01,
-        exponent: -15,
-        significand: 3_141_592_653_589_793,
-    };
-
-    /// The mathematical constant *π*, with 19 sf for internal use.
-    pub(crate) const PI_PRECISE: SciDecimal = SciDecimal {
-        uncertainty: 0,
-        uncertainty_scale: 0,
-        flags: 0x01,
-        exponent: -18,
-        significand: 3_141_592_653_589_793_238,
-    };
-
-    /// The mathematical constant *e*.
-    pub const E: SciDecimal = SciDecimal {
-        uncertainty: 0,
-        uncertainty_scale: 0,
-        flags: 0x01,
-        exponent: -15,
-        significand: 2_718_281_828_459_045,
-    };
-
-    /// The mathematical constant *e*, with 19 sf for internal use.
-    pub(crate) const E_PRECISE: SciDecimal = SciDecimal {
-        uncertainty: 0,
-        uncertainty_scale: 0,
-        flags: 0x01,
-        exponent: -15,
-        significand: 2_718_281_828_459_045_235,
-    };
-
-    /// The natural logarithm of 2, ln(2) = logₑ(2).
-    pub const LN_2: SciDecimal = SciDecimal {
-        uncertainty: 0,
-        uncertainty_scale: 0,
-        flags: 0x01,
-        exponent: -16,
-        significand: 693_147_180_559_945_3,
-    };
-
-    /// The natural logarithm of 2, ln(2) = logₑ(2), with 19 sf for internal use.
-    pub(crate) const LN_2_PRECISE: SciDecimal = SciDecimal {
-        uncertainty: 0,
-        uncertainty_scale: 0,
-        flags: 0x01,
-        exponent: -19,
-        significand: 693_147_180_559_945_309_4,
-    };
-
-    /// The natural logarithm of 10, ln(10) = logₑ(10).
-    pub const LN_10: SciDecimal = SciDecimal {
-        uncertainty: 0,
-        uncertainty_scale: 0,
-        flags: 0x01,
-        exponent: -15,
-        significand: 2_302_585_092_994_046,
-    };
-
-    /// The natural logarithm of 10, ln(10) = logₑ(10), with 19 sf for internal use.
-    pub(crate) const LN_10_PRECISE: SciDecimal = SciDecimal {
-        uncertainty: 0,
-        uncertainty_scale: 0,
-        flags: 0x01,
-        exponent: -18,
-        significand: 2_302_585_092_994_045_684,
-    };
-
-    /// The base-2 logarithm of *e*, log₂(*e*).
-    pub const LOG2_E: SciDecimal = SciDecimal {
-        uncertainty: 0,
-        uncertainty_scale: 0,
-        flags: 0x01,
-        exponent: -15,
-        significand: 1_442_695_040_888_963,
-    };
-
-    /// The base-2 logarithm of *e*, log₂(*e*), with 19 sf for internal use.
-    pub(crate) const LOG2_E_PRECISE: SciDecimal = SciDecimal {
-        uncertainty: 0,
-        uncertainty_scale: 0,
-        flags: 0x01,
-        exponent: -18,
-        significand: 1_442_695_040_888_963_407,
-    };
-
-    /// The base-2 logarithm of 10, log₂(10).
-    pub const LOG2_10: SciDecimal = SciDecimal {
-        uncertainty: 0,
-        uncertainty_scale: 0,
-        flags: 0x01,
-        exponent: -15,
-        significand: 3_321_928_094_887_362,
-    };
-
-    /// The base-2 logarithm of 10, log₂(10), with 19 sf for internal use.
-    pub(crate) const LOG2_10_PRECISE: SciDecimal = SciDecimal {
-        uncertainty: 0,
-        uncertainty_scale: 0,
-        flags: 0x01,
-        exponent: -18,
-        significand: 3_321_928_094_887_362_348,
-    };
-
-    /// The base-10 logarithm of 2, log₁₀(2).
-    pub const LOG10_2: SciDecimal = SciDecimal {
-        uncertainty: 0,
-        uncertainty_scale: 0,
-        flags: 0x01,
-        exponent: -16,
-        significand: 301_029_995_663_981_2,
-    };
-
-    /// The base-10 logarithm of 2, log₁₀(2), with 19 sf for internal use.
-    pub(crate) const LOG10_2_PRECISE: SciDecimal = SciDecimal {
-        uncertainty: 0,
-        uncertainty_scale: 0,
-        flags: 0x01,
-        exponent: -19,
-        significand: 301_029_995_663_981_195_2,
-    };
-
-    /// The base-10 logarithm of *e*, log₁₀(*e*).
-    pub const LOG10_E: SciDecimal = SciDecimal {
-        uncertainty: 0,
-        uncertainty_scale: 0,
-        flags: 0x01,
-        exponent: -16,
-        significand: 434_294_481_903_251_8,
-    };
-
-    /// The base-10 logarithm of *e*, log₁₀(*e*), with 19 sf for internal use.
-    pub(crate) const LOG10_E_PRECISE: SciDecimal = SciDecimal {
-        uncertainty: 0,
-        uncertainty_scale: 0,
-        flags: 0x01,
-        exponent: -19,
-        significand: 434_294_481_903_251_827_7,
-    };
 }
 
 #[cfg(test)]
@@ -1238,10 +877,12 @@ mod tests {
 
     use super::*;
 
+    type Dec = Dec128<true>;
+
     #[test]
     fn new_exact() {
         // Small positive integer
-        let n = SciDecimal::new(4, 0); // 4
+        let n = Dec::new_exact(4, 0); // 4
         assert_eq!(n.flags, 0);
         assert_eq!(n.significand, 4);
         assert_eq!(n.exponent, 0);
@@ -1249,77 +890,77 @@ mod tests {
         assert_eq!(n.uncertainty_scale, 0);
         // Small negative integer
         // Negative integer input stored as unsigned significand and a sign bit
-        let n = SciDecimal::new(-3, 0); // -3
+        let n = Dec::new_exact(-3, 0); // -3
         assert_eq!(n.flags, 1);
         assert_eq!(n.significand, 3);
         assert_eq!(n.exponent, 0);
         assert_eq!(n.uncertainty, 0);
         assert_eq!(n.uncertainty_scale, 0);
         // Positive number where not all digits are significant
-        let n = SciDecimal::new(30, 3); // 30e3 = 30_000 (with only 2 sf)
+        let n = Dec::new_exact(30, 3); // 30e3 = 30_000 (with only 2 sf)
         assert_eq!(n.flags, 0);
         assert_eq!(n.significand, 30);
         assert_eq!(n.exponent, 3);
         // Positive fractional number between 0 and 1
-        let n = SciDecimal::new(456, -3); // 0.456
+        let n = Dec::new_exact(456, -3); // 0.456
         assert_eq!(n.flags, 0);
         assert_eq!(n.significand, 456);
         assert_eq!(n.exponent, -3);
         // As above but negative
-        let n = SciDecimal::new(-456, -3); // -0.456
+        let n = Dec::new_exact(-456, -3); // -0.456
         assert_eq!(n.flags, 1);
         assert_eq!(n.significand, 456);
         assert_eq!(n.exponent, -3);
         // Positive fractional number greater than 1
-        let n = SciDecimal::new(123456, -4); // 12.3456
+        let n = Dec::new_exact(123456, -4); // 12.3456
         assert_eq!(n.flags, 0);
         assert_eq!(n.significand, 123456);
         assert_eq!(n.exponent, -4);
         // As above but negative
-        let n = SciDecimal::new(-123456, -4); // -12.3456
+        let n = Dec::new_exact(-123456, -4); // -12.3456
         assert_eq!(n.flags, 1);
         assert_eq!(n.significand, 123456);
         assert_eq!(n.exponent, -4);
         // Numbers with largest allowed significand is fine
         // regardless of exponent and sign
         let max_pos_sig = 10_i64.pow(16) - 1;
-        assert_eq!(max_pos_sig, SciDecimal::MAX_SIGNIFICAND_SIGNED);
-        assert_eq!(max_pos_sig as u64, SciDecimal::MAX_SIGNIFICAND);
-        let n = SciDecimal::new(max_pos_sig, 0);
+        assert_eq!(max_pos_sig, Dec::MAX_SIGNIFICAND_SIGNED);
+        assert_eq!(max_pos_sig as u64, Dec::MAX_SIGNIFICAND);
+        let n = Dec::new_exact(max_pos_sig, 0);
         assert_eq!(n.flags, 0);
         assert_eq!(n.significand, 9_999_999_999_999_999);
         assert_eq!(n.exponent, 0);
-        let n = SciDecimal::new(max_pos_sig, 42);
+        let n = Dec::new_exact(max_pos_sig, 42);
         assert_eq!(n.flags, 0);
         assert_eq!(n.significand, 9_999_999_999_999_999);
         assert_eq!(n.exponent, 42);
-        let n = SciDecimal::new(max_pos_sig, -42);
+        let n = Dec::new_exact(max_pos_sig, -42);
         assert_eq!(n.flags, 0);
         assert_eq!(n.significand, 9_999_999_999_999_999);
         assert_eq!(n.exponent, -42);
         let max_neg_sig = -max_pos_sig;
-        assert_eq!(max_neg_sig, SciDecimal::MIN_SIGNIFICAND_SIGNED);
+        assert_eq!(max_neg_sig, Dec::MIN_SIGNIFICAND_SIGNED);
         assert!(max_neg_sig.is_negative());
-        let n = SciDecimal::new(max_neg_sig, 0);
+        let n = Dec::new_exact(max_neg_sig, 0);
         assert_eq!(n.flags, 1);
         assert_eq!(n.significand, 9_999_999_999_999_999);
         assert_eq!(n.exponent, 0);
-        let n = SciDecimal::new(max_neg_sig, 42);
+        let n = Dec::new_exact(max_neg_sig, 42);
         assert_eq!(n.flags, 1);
         assert_eq!(n.significand, 9_999_999_999_999_999);
         assert_eq!(n.exponent, 42);
-        let n = SciDecimal::new(max_neg_sig, -42);
+        let n = Dec::new_exact(max_neg_sig, -42);
         assert_eq!(n.flags, 1);
         assert_eq!(n.significand, 9_999_999_999_999_999);
         assert_eq!(n.exponent, -42);
         // Largest/smallest significand and exponent are fine (and finite)
-        let n = SciDecimal::new(max_pos_sig, i16::MAX);
+        let n = Dec::new_exact(max_pos_sig, i16::MAX);
         assert_eq!(n.flags, 0);
         assert_eq!(n.significand, 9_999_999_999_999_999);
         assert_eq!(n.exponent, i16::MAX);
         assert_eq!(n.uncertainty, 0);
         assert_eq!(n.uncertainty_scale, 0);
-        let n = SciDecimal::new(max_neg_sig, i16::MIN);
+        let n = Dec::new_exact(max_neg_sig, i16::MIN);
         assert_eq!(n.flags, 1);
         assert_eq!(n.significand, 9_999_999_999_999_999);
         assert_eq!(n.exponent, i16::MIN);
@@ -1331,27 +972,27 @@ mod tests {
     #[should_panic]
     fn new_panics_too_high() {
         // One higher than maximum significand i.e. +10^16 should panic
-        let _ = SciDecimal::new(10_i64.pow(16), 0);
+        let _ = Dec::new_exact(10_i64.pow(16), 0);
     }
 
     #[test]
     #[should_panic]
     fn new_panics_too_low() {
         // One lower than maximum significand i.e. −(10^16) should panic
-        let _ = SciDecimal::new(-(10_i64.pow(16)), 0);
+        let _ = Dec::new_exact(-(10_i64.pow(16)), 0);
     }
 
     #[test]
     fn new_with_uncertainty() {
         // Small positive integer, exact but created using new_with_uncertainty()
-        let n = SciDecimal::new_with_uncertainty(4, 0, 0); // 4
+        let n = Dec::new_uncertain(4, 0, 0); // 4
         assert_eq!(n.flags, 0);
         assert_eq!(n.significand, 4);
         assert_eq!(n.exponent, 0);
         assert_eq!(n.uncertainty, 0);
         assert_eq!(n.uncertainty_scale, 0);
         // Small positive integer
-        let n = SciDecimal::new_with_uncertainty(4, 2, 0); // 4 ± 2
+        let n = Dec::new_uncertain(4, 2, 0); // 4 ± 2
         assert_eq!(n.flags, 0);
         assert_eq!(n.significand, 4);
         assert_eq!(n.exponent, 0);
@@ -1359,42 +1000,42 @@ mod tests {
         assert_eq!(n.uncertainty_scale, 0);
         // Small negative integer, uncertainty stored unsigned
         // Negative integer input stored as unsigned significand and a sign bit
-        let n = SciDecimal::new_with_uncertainty(-3, 1, 0); // −3 ± 1
+        let n = Dec::new_uncertain(-3, 1, 0); // −3 ± 1
         assert_eq!(n.flags, 1);
         assert_eq!(n.significand, 3);
         assert_eq!(n.exponent, 0);
         assert_eq!(n.uncertainty, 1);
         assert_eq!(n.uncertainty_scale, 0);
         // Positive number where not all digits are significant
-        let n = SciDecimal::new_with_uncertainty(30, 4, 3); // 30(4)e3 = 30_000 (with only 2 sf) ± 4_000
+        let n = Dec::new_uncertain(30, 4, 3); // 30(4)e3 = 30_000 (with only 2 sf) ± 4_000
         assert_eq!(n.flags, 0);
         assert_eq!(n.significand, 30);
         assert_eq!(n.exponent, 3);
         assert_eq!(n.uncertainty, 4);
         assert_eq!(n.uncertainty_scale, 0);
         // Uncertainty bigger than the actual value
-        let n = SciDecimal::new_with_uncertainty(-45, 67, -1); // −4.5 ± 6.7
+        let n = Dec::new_uncertain(-45, 67, -1); // −4.5 ± 6.7
         assert_eq!(n.flags, 1);
         assert_eq!(n.significand, 45);
         assert_eq!(n.exponent, -1);
         assert_eq!(n.uncertainty, 67);
         assert_eq!(n.uncertainty_scale, 0);
         // Positive fractional number between 0 and 1
-        let n = SciDecimal::new_with_uncertainty(456, 3, -3); // 0.456 ± 0.003
+        let n = Dec::new_uncertain(456, 3, -3); // 0.456 ± 0.003
         assert_eq!(n.flags, 0);
         assert_eq!(n.significand, 456);
         assert_eq!(n.exponent, -3);
         assert_eq!(n.uncertainty, 3);
         assert_eq!(n.uncertainty_scale, 0);
         // As above but negative and uncertainty with 2 sf
-        let n = SciDecimal::new_with_uncertainty(-456, 32, -3); // -0.456 ± 0.032
+        let n = Dec::new_uncertain(-456, 32, -3); // -0.456 ± 0.032
         assert_eq!(n.flags, 1);
         assert_eq!(n.significand, 456);
         assert_eq!(n.exponent, -3);
         assert_eq!(n.uncertainty, 32);
         assert_eq!(n.uncertainty_scale, 0);
         // Positive fractional number greater than 1
-        let n = SciDecimal::new_with_uncertainty(123456, 5, -4); // 12.3456 ± 0.0005
+        let n = Dec::new_uncertain(123456, 5, -4); // 12.3456 ± 0.0005
         assert_eq!(n.flags, 0);
         assert_eq!(n.significand, 123456);
         assert_eq!(n.exponent, -4);
@@ -1402,34 +1043,26 @@ mod tests {
         assert_eq!(n.uncertainty_scale, 0);
         // Largest allowed significand is fine even though the significand + the
         // uncertainty would overflow
-        let n = SciDecimal::new_with_uncertainty(SciDecimal::MAX_SIGNIFICAND_SIGNED, 5, 0);
+        let n = Dec::new_uncertain(Dec::MAX_SIGNIFICAND_SIGNED, 5, 0);
         assert_eq!(n.flags, 0);
         assert_eq!(n.significand, 9_999_999_999_999_999);
         assert_eq!(n.exponent, 0);
         assert_eq!(n.uncertainty, 5);
         assert_eq!(n.uncertainty_scale, 0);
         // Largest allowed uncertainty significand is also fine
-        let n = SciDecimal::new_with_uncertainty(SciDecimal::MAX_SIGNIFICAND_SIGNED, u32::MAX, 42);
+        let n = Dec::new_uncertain(Dec::MAX_SIGNIFICAND_SIGNED, u32::MAX, 42);
         assert_eq!(n.flags, 0);
         assert_eq!(n.significand, 9_999_999_999_999_999);
         assert_eq!(n.exponent, 42);
         assert_eq!(n.uncertainty, 4294967295);
         assert_eq!(n.uncertainty_scale, 0);
-        let n = SciDecimal::new_with_uncertainty(
-            SciDecimal::MIN_SIGNIFICAND_SIGNED,
-            u32::MAX,
-            i16::MIN,
-        );
+        let n = Dec::new_uncertain(Dec::MIN_SIGNIFICAND_SIGNED, u32::MAX, i16::MIN);
         assert_eq!(n.flags, 1);
         assert_eq!(n.significand, 9_999_999_999_999_999);
         assert_eq!(n.exponent, -32768);
         assert_eq!(n.uncertainty, 4294967295);
         assert_eq!(n.uncertainty_scale, 0);
-        let n = SciDecimal::new_with_uncertainty(
-            SciDecimal::MAX_SIGNIFICAND_SIGNED,
-            u32::MAX,
-            i16::MAX,
-        );
+        let n = Dec::new_uncertain(Dec::MAX_SIGNIFICAND_SIGNED, u32::MAX, i16::MAX);
         assert_eq!(n.flags, 0);
         assert_eq!(n.significand, 9_999_999_999_999_999);
         assert_eq!(n.exponent, 32767);
@@ -1439,53 +1072,53 @@ mod tests {
 
     #[test]
     fn from_scientific_parts() {
-        let n = SciDecimal::from_scientific_parts(3, 0, 0, 0, 0); // 3
+        let n = Dec::from_scientific_parts(3, 0, 0, 0, 0); // 3
         assert_eq!(n.flags, 0);
         assert_eq!(n.significand, 3);
         assert_eq!(n.exponent, 0);
         assert_eq!(n.uncertainty, 0);
         assert_eq!(n.uncertainty_scale, 0);
-        let n = SciDecimal::from_scientific_parts(-3, 0, 0, 0, 0); // -3
+        let n = Dec::from_scientific_parts(-3, 0, 0, 0, 0); // -3
         assert_eq!(n.flags, 1);
         assert_eq!(n.significand, 3);
         assert_eq!(n.exponent, 0);
         assert_eq!(n.uncertainty, 0);
         assert_eq!(n.uncertainty_scale, 0);
-        let n = SciDecimal::from_scientific_parts(3, 0, 0, 1, 0); // 3.0
+        let n = Dec::from_scientific_parts(3, 0, 0, 1, 0); // 3.0
         assert_eq!(n.flags, 0);
         assert_eq!(n.significand, 30);
         assert_eq!(n.exponent, -1);
         assert_eq!(n.uncertainty, 0);
         assert_eq!(n.uncertainty_scale, 0);
-        let n = SciDecimal::from_scientific_parts(3, 00, 0, 2, 0); // 3.00
+        let n = Dec::from_scientific_parts(3, 00, 0, 2, 0); // 3.00
         assert_eq!(n.flags, 0);
         assert_eq!(n.significand, 300);
         assert_eq!(n.exponent, -2);
         assert_eq!(n.uncertainty, 0);
         assert_eq!(n.uncertainty_scale, 0);
-        let n = SciDecimal::from_scientific_parts(6, 72, 0, 2, 0); // 6.72e0
+        let n = Dec::from_scientific_parts(6, 72, 0, 2, 0); // 6.72e0
         assert_eq!(n.flags, 0);
         assert_eq!(n.significand, 672);
         assert_eq!(n.exponent, -2);
         // Specifying `places` as a number less than the actual number of figures in
         // `fraction` leads to surprising, but entirely predictable results
-        let n = SciDecimal::from_scientific_parts(6, 72, 0, 0, 0); // (6+72)e0 = 78e0
+        let n = Dec::from_scientific_parts(6, 72, 0, 0, 0); // (6+72)e0 = 78e0
         assert_eq!(n.flags, 0);
         assert_eq!(n.significand, 78);
         assert_eq!(n.exponent, 0);
-        let n = SciDecimal::from_scientific_parts(-2, 036, 0, 3, 5); // -2.036e5
+        let n = Dec::from_scientific_parts(-2, 036, 0, 3, 5); // -2.036e5
         assert_eq!(n.flags, 1);
         assert_eq!(n.significand, 2036);
         assert_eq!(n.exponent, 2);
         // Uncertainty to 1 sf
-        let n = SciDecimal::from_scientific_parts(2, 161, 9, 3, -7); // 2.161(9)e-7
+        let n = Dec::from_scientific_parts(2, 161, 9, 3, -7); // 2.161(9)e-7
         assert_eq!(n.flags, 0);
         assert_eq!(n.significand, 2161);
         assert_eq!(n.exponent, -10);
         assert_eq!(n.uncertainty, 9);
         assert_eq!(n.uncertainty_scale, 0);
         // Uncertainty to 2 sf
-        let n = SciDecimal::from_scientific_parts(2, 1613, 92, 4, -7); // 2.1613(92)e-7
+        let n = Dec::from_scientific_parts(2, 1613, 92, 4, -7); // 2.1613(92)e-7
         assert_eq!(n.flags, 0);
         assert_eq!(n.significand, 21613);
         assert_eq!(n.exponent, -11);
@@ -1498,33 +1131,33 @@ mod tests {
         // Check round trip for all those examples above
         // Note that as the values returned are for the normalized representation,
         // the output may be different to the input if the input was not normalized
-        let n = SciDecimal::from_scientific_parts(3, 0, 0, 0, 0); // 3
+        let n = Dec::from_scientific_parts(3, 0, 0, 0, 0); // 3
         assert_eq!(n.to_scientific_parts(), Some((3, 0, 0, 0, 0)));
-        let n = SciDecimal::from_scientific_parts(-3, 0, 0, 0, 0); // -3
+        let n = Dec::from_scientific_parts(-3, 0, 0, 0, 0); // -3
         assert_eq!(n.to_scientific_parts(), Some((-3, 0, 0, 0, 0)));
-        let n = SciDecimal::from_scientific_parts(3, 0, 0, 1, 0); // 3.0
+        let n = Dec::from_scientific_parts(3, 0, 0, 1, 0); // 3.0
         assert_eq!(n.to_scientific_parts(), Some((3, 0, 0, 1, 0)));
-        let n = SciDecimal::from_scientific_parts(3, 00, 0, 2, 0); // 3.00
+        let n = Dec::from_scientific_parts(3, 00, 0, 2, 0); // 3.00
         assert_eq!(n.to_scientific_parts(), Some((3, 0, 0, 2, 0)));
-        let n = SciDecimal::from_scientific_parts(6, 72, 0, 2, 0); // 6.72e0
+        let n = Dec::from_scientific_parts(6, 72, 0, 2, 0); // 6.72e0
         assert_eq!(n.to_scientific_parts(), Some((6, 72, 0, 2, 0)));
         // Specifying `places` as a number less than the actual number of figures in
         // `fraction` leads to surprising, but entirely predictable results
-        let n = SciDecimal::from_scientific_parts(6, 72, 0, 0, 0); // (6+72)e0 = 78e0
+        let n = Dec::from_scientific_parts(6, 72, 0, 0, 0); // (6+72)e0 = 78e0
         assert_eq!(n.to_scientific_parts(), Some((7, 8, 0, 1, 1)));
-        let n = SciDecimal::from_scientific_parts(-2, 036, 0, 3, 5); // -2.036e5
+        let n = Dec::from_scientific_parts(-2, 036, 0, 3, 5); // -2.036e5
         assert_eq!(n.to_scientific_parts(), Some((-2, 036, 0, 3, 5)));
-        let n = SciDecimal::from_scientific_parts(2, 161, 9, 3, -7); // 2.161(9)e-7
+        let n = Dec::from_scientific_parts(2, 161, 9, 3, -7); // 2.161(9)e-7
         assert_eq!(n.to_scientific_parts(), Some((2, 161, 9, 3, -7)));
-        let n = SciDecimal::from_scientific_parts(2, 1613, 92, 4, -7); // 2.1613(92)e-7
+        let n = Dec::from_scientific_parts(2, 1613, 92, 4, -7); // 2.1613(92)e-7
         assert_eq!(n.to_scientific_parts(), Some((2, 1613, 92, 4, -7)));
         // Special values should just return `None`
-        assert!(SciDecimal::NAN.to_scientific_parts().is_none());
-        assert!(SciDecimal::INFINITY.to_scientific_parts().is_none());
-        assert!(SciDecimal::NEG_INFINITY.to_scientific_parts().is_none());
+        assert!(Dec::NAN.to_scientific_parts().is_none());
+        assert!(Dec::INFINITY.to_scientific_parts().is_none());
+        assert!(Dec::NEG_INFINITY.to_scientific_parts().is_none());
         // Including when the uncertainty is non-finite, as no sensible value can be
         // returned for it
-        let nan_uncert = SciDecimal {
+        let nan_uncert = Dec {
             significand: 1234,
             uncertainty: 0,
             exponent: -6,
@@ -1532,7 +1165,7 @@ mod tests {
             flags: 0b0011_0000,
         };
         assert!(nan_uncert.to_scientific_parts().is_none());
-        let inf_uncert = SciDecimal {
+        let inf_uncert = Dec {
             significand: 1234,
             uncertainty: 0,
             exponent: -6,
@@ -1545,9 +1178,9 @@ mod tests {
     #[test]
     fn is_nan() {
         // Canonical NaN
-        assert!(SciDecimal::NAN.nan_bit());
-        assert!(SciDecimal::NAN.is_nan());
-        let n = SciDecimal {
+        assert!(Dec::NAN.nan_bit());
+        assert!(Dec::NAN.is_nan());
+        let n = Dec {
             significand: 0,
             uncertainty: 0,
             exponent: 0,
@@ -1559,7 +1192,7 @@ mod tests {
         // The value of bits 0-3 can actually be anything and it's still a NaN
         for nibble in 0..16 {
             dbg!(nibble);
-            let n = SciDecimal {
+            let n = Dec {
                 significand: 0,
                 uncertainty: 0,
                 exponent: 0,
@@ -1574,7 +1207,7 @@ mod tests {
         // also be correctly identified as a NaN
         for flags in 0x80..=0xEF {
             dbg!(flags);
-            let n = SciDecimal {
+            let n = Dec {
                 significand: 0,
                 uncertainty: 0,
                 exponent: 0,
@@ -1587,7 +1220,7 @@ mod tests {
         // Any other flags configuration should not be identified as a NaN
         for flags in 0x00..=0x7F {
             dbg!(flags);
-            let n = SciDecimal {
+            let n = Dec {
                 significand: 0,
                 uncertainty: 0,
                 exponent: 0,
@@ -1602,40 +1235,40 @@ mod tests {
     #[test]
     fn is_inf() {
         // Canonical +∞
-        assert!(SciDecimal::INFINITY.inf_bit());
-        assert!(SciDecimal::INFINITY.is_infinite());
-        let n = SciDecimal {
+        assert!(Dec::INFINITY.nonfinite_bit());
+        assert!(Dec::INFINITY.is_infinite());
+        let n = Dec {
             significand: 0,
             uncertainty: 0,
             exponent: 0,
             uncertainty_scale: 0,
             flags: 0x70,
         };
-        assert!(n.inf_bit());
+        assert!(n.nonfinite_bit());
         assert!(n.is_infinite());
         // Canonical −∞
-        assert!(SciDecimal::NEG_INFINITY.inf_bit());
-        assert!(SciDecimal::NEG_INFINITY.is_infinite());
-        let n = SciDecimal {
+        assert!(Dec::NEG_INFINITY.nonfinite_bit());
+        assert!(Dec::NEG_INFINITY.is_infinite());
+        let n = Dec {
             significand: 0,
             uncertainty: 0,
             exponent: 0,
             uncertainty_scale: 0,
             flags: 0x71,
         };
-        assert!(n.inf_bit());
+        assert!(n.nonfinite_bit());
         assert!(n.is_infinite());
         // The value of bits 0-3 can actually be anything and it's still an infinity
         for nibble in 0..16 {
             dbg!(nibble);
-            let n = SciDecimal {
+            let n = Dec {
                 significand: 0,
                 uncertainty: 0,
                 exponent: 0,
                 uncertainty_scale: 0,
                 flags: 0x70 | nibble,
             };
-            assert!(n.inf_bit());
+            assert!(n.nonfinite_bit());
             assert!(n.is_infinite());
         }
         // We promise as an invariant that any infinity will always have 0x7x
@@ -1643,38 +1276,38 @@ mod tests {
         // 0) should be correctly identified as an infinity
         for flags in 0x40..=0x7F {
             dbg!(flags);
-            let n = SciDecimal {
+            let n = Dec {
                 significand: 0,
                 uncertainty: 0,
                 exponent: 0,
                 uncertainty_scale: 0,
                 flags,
             };
-            assert!(n.inf_bit());
+            assert!(n.nonfinite_bit());
             assert!(n.is_infinite());
         }
         // Any flags configuration where bit 6 is 0 should not be identified as an
         // infinity
         for flags in 0x00..=0x3F {
             dbg!(flags);
-            let n = SciDecimal {
+            let n = Dec {
                 significand: 0,
                 uncertainty: 0,
                 exponent: 0,
                 uncertainty_scale: 0,
                 flags,
             };
-            assert!(!n.inf_bit());
+            assert!(!n.nonfinite_bit());
             assert!(!n.is_infinite());
         }
         // Importantly, NaN is not considered infinite even though the infinity bit is 1
-        assert!(SciDecimal::NAN.inf_bit());
-        assert!(!SciDecimal::NAN.is_infinite());
+        assert!(Dec::NAN.nonfinite_bit());
+        assert!(!Dec::NAN.is_infinite());
         // Any flags configuration where bit 7 is 1 should not be identified as an
         // infinity
         for flags in 0x80..=0xEF {
             dbg!(flags);
-            let n = SciDecimal {
+            let n = Dec {
                 significand: 0,
                 uncertainty: 0,
                 exponent: 0,
@@ -1690,18 +1323,18 @@ mod tests {
     #[test]
     fn is_finite() {
         // NaN, inf are not finite
-        assert!(!SciDecimal::NAN.is_finite());
-        assert!(!SciDecimal::INFINITY.is_finite());
-        assert!(!SciDecimal::NEG_INFINITY.is_finite());
+        assert!(!Dec::NAN.is_finite());
+        assert!(!Dec::INFINITY.is_finite());
+        assert!(!Dec::NEG_INFINITY.is_finite());
         // Zero is finite
-        assert!(SciDecimal::ZERO.is_finite());
-        assert!(SciDecimal::NEG_ZERO.is_finite());
+        assert!(Dec::ZERO.is_finite());
+        assert!(Dec::NEG_ZERO.is_finite());
         // Other numbers are finite, whether positive or negative, integer or fractional
-        assert!(SciDecimal::ONE.is_finite());
-        assert!(SciDecimal::NEG_ONE.is_finite());
-        assert!(SciDecimal::TWO.is_finite());
+        assert!(Dec::ONE.is_finite());
+        assert!(Dec::NEG_ONE.is_finite());
+        assert!(Dec::TWO.is_finite());
         // Positive integer
-        let n = SciDecimal {
+        let n = Dec {
             significand: 1234,
             uncertainty: 0,
             exponent: 0,
@@ -1710,7 +1343,7 @@ mod tests {
         };
         assert!(n.is_finite());
         // Negative integer
-        let n = SciDecimal {
+        let n = Dec {
             significand: 1234,
             uncertainty: 0,
             exponent: 0,
@@ -1719,7 +1352,7 @@ mod tests {
         };
         assert!(n.is_finite());
         // Fractional
-        let n = SciDecimal {
+        let n = Dec {
             significand: 1234,
             uncertainty: 0,
             exponent: -6,
@@ -1728,7 +1361,7 @@ mod tests {
         };
         assert!(n.is_finite());
         // Inexact is still finite, it's a property of the number
-        let n = SciDecimal {
+        let n = Dec {
             significand: 1234,
             uncertainty: 5,
             exponent: 0,
@@ -1737,7 +1370,7 @@ mod tests {
         };
         assert!(n.is_finite());
         // Even if the uncertainty is infinite, number can still be finite
-        let n = SciDecimal {
+        let n = Dec {
             significand: 42,
             uncertainty: 7, // Overridden by uncertainty inf flag
             exponent: 0,
@@ -1746,7 +1379,7 @@ mod tests {
         };
         assert!(n.is_finite());
         // Even if the uncertainty is NaN, number can still be finite
-        let n = SciDecimal {
+        let n = Dec {
             significand: 42,
             uncertainty: 7, // Overridden by uncertainty inf flag
             exponent: 0,
@@ -1761,17 +1394,17 @@ mod tests {
         // We don't do subnormal values, so the only values that are finite but not
         // normal are zeros (but there are many of those, and in particular the value
         // being zero or not should be independent of the uncertainty)
-        assert!(!SciDecimal::NAN.is_normal());
-        assert!(!SciDecimal::INFINITY.is_normal());
-        assert!(!SciDecimal::NEG_INFINITY.is_normal());
-        assert!(!SciDecimal::ZERO.is_normal());
-        assert!(!SciDecimal::NEG_ZERO.is_normal());
+        assert!(!Dec::NAN.is_normal());
+        assert!(!Dec::INFINITY.is_normal());
+        assert!(!Dec::NEG_INFINITY.is_normal());
+        assert!(!Dec::ZERO.is_normal());
+        assert!(!Dec::NEG_ZERO.is_normal());
         // Other numbers are normal, whether positive or negative, integer or fractional
-        assert!(SciDecimal::ONE.is_normal());
-        assert!(SciDecimal::NEG_ONE.is_normal());
-        assert!(SciDecimal::TWO.is_normal());
+        assert!(Dec::ONE.is_normal());
+        assert!(Dec::NEG_ONE.is_normal());
+        assert!(Dec::TWO.is_normal());
         // Positive integer
-        let n = SciDecimal {
+        let n = Dec {
             significand: 1234,
             uncertainty: 0,
             exponent: 0,
@@ -1780,7 +1413,7 @@ mod tests {
         };
         assert!(n.is_normal());
         // Negative integer
-        let n = SciDecimal {
+        let n = Dec {
             significand: 1234,
             uncertainty: 0,
             exponent: 0,
@@ -1789,7 +1422,7 @@ mod tests {
         };
         assert!(n.is_normal());
         // Fractional
-        let n = SciDecimal {
+        let n = Dec {
             significand: 1234,
             uncertainty: 0,
             exponent: -6,
@@ -1798,7 +1431,7 @@ mod tests {
         };
         assert!(n.is_normal());
         // Inexact is still normal, it's a property of the number
-        let n = SciDecimal {
+        let n = Dec {
             significand: 1234,
             uncertainty: 5,
             exponent: 0,
@@ -1807,7 +1440,7 @@ mod tests {
         };
         assert!(n.is_normal());
         // Even if the uncertainty is infinite, number can still be normal
-        let n = SciDecimal {
+        let n = Dec {
             significand: 42,
             uncertainty: 7, // Overridden by uncertainty inf flag
             exponent: 0,
@@ -1816,7 +1449,7 @@ mod tests {
         };
         assert!(n.is_normal());
         // Even if the uncertainty is NaN, number can still be normal
-        let n = SciDecimal {
+        let n = Dec {
             significand: 42,
             uncertainty: 7, // Overridden by uncertainty inf flag
             exponent: 0,
@@ -1829,7 +1462,7 @@ mod tests {
     #[test]
     fn uncert_is_finite() {
         // Exact numbers
-        let n = SciDecimal {
+        let n = Dec {
             significand: 1234,
             uncertainty: 0,
             exponent: -6,
@@ -1837,10 +1470,10 @@ mod tests {
             flags: 0x00,
         };
         assert!(n.uncertainty_is_finite());
-        let n = SciDecimal::new(42, 0);
+        let n = Dec::new_exact(42, 0);
         assert!(n.uncertainty_is_finite());
         // Numbers with uncertainty
-        let n = SciDecimal {
+        let n = Dec {
             significand: 1234,
             uncertainty: 7,
             exponent: -6,
@@ -1848,14 +1481,14 @@ mod tests {
             flags: 0x01,
         };
         assert!(n.uncertainty_is_finite());
-        let n = SciDecimal::new_with_uncertainty(42, 7, 0);
+        let n = Dec::new_uncertain(42, 7, 0);
         assert!(n.uncertainty_is_finite());
     }
 
     #[test]
     fn uncert_is_normal() {
         // Exact numbers
-        let n = SciDecimal {
+        let n = Dec {
             significand: 1234,
             uncertainty: 0,
             exponent: -6,
@@ -1863,10 +1496,10 @@ mod tests {
             flags: 0x00,
         };
         assert!(!n.uncertainty_is_normal());
-        let n = SciDecimal::new(42, 0);
+        let n = Dec::new_exact(42, 0);
         assert!(!n.uncertainty_is_normal());
         // Numbers with uncertainty
-        let n = SciDecimal {
+        let n = Dec {
             significand: 1234,
             uncertainty: 7,
             exponent: -6,
@@ -1874,7 +1507,7 @@ mod tests {
             flags: 0x01,
         };
         assert!(n.uncertainty_is_normal());
-        let n = SciDecimal::new_with_uncertainty(42, 7, 0);
+        let n = Dec::new_uncertain(42, 7, 0);
         assert!(n.uncertainty_is_normal());
     }
 
@@ -1889,28 +1522,28 @@ mod tests {
         ) {
             // Just create and test a NaN, an infinity, a zero, and a finite non-zero number
             // from the same inputs
-            let nan = SciDecimal {
+            let nan = Dec {
                 significand,
                 uncertainty,
                 exponent,
                 uncertainty_scale,
                 flags: flags | 0b1111_0000, // Bits 7–4 definitely 1
             };
-            let inf = SciDecimal {
+            let inf = Dec {
                 significand,
                 uncertainty,
                 exponent,
                 uncertainty_scale,
                 flags: (flags & !0b1000_0000) | 0b0111_0000, // Bit 7 definitely 0, bits 6–4 definitely 1
             };
-            let zer = SciDecimal {
+            let zer = Dec {
                 significand: 0,
                 uncertainty,
                 exponent,
                 uncertainty_scale,
                 flags: flags & !0b1100_0000, // Bits 7 & 6 definitely 0
             };
-            let fin = SciDecimal {
+            let fin = Dec {
                 significand,
                 uncertainty,
                 exponent,
@@ -1933,28 +1566,28 @@ mod tests {
         ) {
             // Just create and test a NaN, an infinity, a zero, and a finite non-zero number
             // from the same inputs
-            let nan = SciDecimal {
+            let nan = Dec {
                 significand,
                 uncertainty,
                 exponent,
                 uncertainty_scale,
                 flags: flags | 0b1111_0000, // Bits 7–4 definitely 1
             };
-            let inf = SciDecimal {
+            let inf = Dec {
                 significand,
                 uncertainty,
                 exponent,
                 uncertainty_scale,
                 flags: (flags & !0b1000_0000) | 0b0111_0000, // Bit 7 definitely 0, bits 6–4 definitely 1
             };
-            let zer = SciDecimal {
+            let zer = Dec {
                 significand: 0,
                 uncertainty,
                 exponent,
                 uncertainty_scale,
                 flags: flags & !0b1100_0000, // Bits 7 & 6 definitely 0
             };
-            let fin = SciDecimal {
+            let fin = Dec {
                 significand,
                 uncertainty,
                 exponent,
@@ -1977,28 +1610,28 @@ mod tests {
         ) {
             // Just create and test a NaN, an infinity, a zero, and a finite non-zero number
             // from the same inputs
-            let nan = SciDecimal {
+            let nan = Dec {
                 significand,
                 uncertainty,
                 exponent,
                 uncertainty_scale,
                 flags: flags | 0b1111_0000, // Bits 7–4 definitely 1
             };
-            let inf = SciDecimal {
+            let inf = Dec {
                 significand,
                 uncertainty,
                 exponent,
                 uncertainty_scale,
                 flags: (flags & !0b1000_0000) | 0b0111_0000, // Bit 7 definitely 0, bits 6–4 definitely 1
             };
-            let zer = SciDecimal {
+            let zer = Dec {
                 significand: 0,
                 uncertainty,
                 exponent,
                 uncertainty_scale,
                 flags: flags & !0b1100_0000, // Bits 7 & 6 definitely 0
             };
-            let fin = SciDecimal {
+            let fin = Dec {
                 significand,
                 uncertainty,
                 exponent,
@@ -2021,28 +1654,28 @@ mod tests {
         ) {
             // Just create and test a NaN, an infinity, a zero, and a finite non-zero number
             // from the same inputs
-            let nan = SciDecimal {
+            let nan = Dec {
                 significand,
                 uncertainty,
                 exponent,
                 uncertainty_scale,
                 flags: flags | 0b1111_0000, // Bits 7–4 definitely 1
             };
-            let inf = SciDecimal {
+            let inf = Dec {
                 significand,
                 uncertainty,
                 exponent,
                 uncertainty_scale,
                 flags: (flags & !0b1000_0000) | 0b0111_0000, // Bit 7 definitely 0, bits 6–4 definitely 1
             };
-            let zer = SciDecimal {
+            let zer = Dec {
                 significand: 0,
                 uncertainty,
                 exponent,
                 uncertainty_scale,
                 flags: flags & !0b1100_0000, // Bits 7 & 6 definitely 0
             };
-            let fin = SciDecimal {
+            let fin = Dec {
                 significand,
                 uncertainty,
                 exponent,
@@ -2066,28 +1699,28 @@ mod tests {
             // Just create and test a number with a NaN uncertainty, an infinity
             // uncertainty, a zero uncertainty, and a finite non-zero uncertainty
             // from the same input numbers
-            let nan_uncert = SciDecimal {
+            let nan_uncert = Dec {
                 significand,
                 uncertainty,
                 exponent,
                 uncertainty_scale,
                 flags: flags | 0b0011_0000, // Bits 5 & 4 definitely 1
             };
-            let inf_uncert = SciDecimal {
+            let inf_uncert = Dec {
                 significand,
                 uncertainty,
                 exponent,
                 uncertainty_scale,
                 flags: (flags & !0b0010_0000) | 0b0001_0000, // Bit 5 definitely 0, bit 4 definitely 1
             };
-            let zer_uncert = SciDecimal {
+            let zer_uncert = Dec {
                 significand,
                 uncertainty: 0,
                 exponent,
                 uncertainty_scale,
                 flags: flags & !0b0011_0000, // Bits 5 & 4 definitely 0
             };
-            let fin_uncert = SciDecimal {
+            let fin_uncert = Dec {
                 significand,
                 uncertainty,
                 exponent,
@@ -2111,28 +1744,28 @@ mod tests {
             // Just create and test a number with a NaN uncertainty, an infinity
             // uncertainty, a zero uncertainty, and a finite non-zero uncertainty
             // from the same input numbers
-            let nan_uncert = SciDecimal {
+            let nan_uncert = Dec {
                 significand,
                 uncertainty,
                 exponent,
                 uncertainty_scale,
                 flags: flags | 0b0011_0000, // Bits 5 & 4 definitely 1
             };
-            let inf_uncert = SciDecimal {
+            let inf_uncert = Dec {
                 significand,
                 uncertainty,
                 exponent,
                 uncertainty_scale,
                 flags: (flags & !0b0010_0000) | 0b0001_0000, // Bit 5 definitely 0, bit 4 definitely 1
             };
-            let zer_uncert = SciDecimal {
+            let zer_uncert = Dec {
                 significand,
                 uncertainty: 0,
                 exponent,
                 uncertainty_scale,
                 flags: flags & !0b0011_0000, // Bits 5 & 4 definitely 0
             };
-            let fin_uncert = SciDecimal {
+            let fin_uncert = Dec {
                 significand,
                 uncertainty,
                 exponent,
@@ -2156,28 +1789,28 @@ mod tests {
             // Just create and test a number with a NaN uncertainty, an infinity
             // uncertainty, a zero uncertainty, and a finite non-zero uncertainty
             // from the same input numbers
-            let nan_uncert = SciDecimal {
+            let nan_uncert = Dec {
                 significand,
                 uncertainty,
                 exponent,
                 uncertainty_scale,
                 flags: flags | 0b0011_0000, // Bits 5 & 4 definitely 1
             };
-            let inf_uncert = SciDecimal {
+            let inf_uncert = Dec {
                 significand,
                 uncertainty,
                 exponent,
                 uncertainty_scale,
                 flags: (flags & !0b0010_0000) | 0b0001_0000, // Bit 5 definitely 0, bit 4 definitely 1
             };
-            let zer_uncert = SciDecimal {
+            let zer_uncert = Dec {
                 significand,
                 uncertainty: 0,
                 exponent,
                 uncertainty_scale,
                 flags: flags & !0b0011_0000, // Bits 5 & 4 definitely 0
             };
-            let fin_uncert = SciDecimal {
+            let fin_uncert = Dec {
                 significand,
                 uncertainty,
                 exponent,
@@ -2201,28 +1834,28 @@ mod tests {
             // Just create and test a number with a NaN uncertainty, an infinity
             // uncertainty, a zero uncertainty, and a finite non-zero uncertainty
             // from the same input numbers
-            let nan_uncert = SciDecimal {
+            let nan_uncert = Dec {
                 significand,
                 uncertainty,
                 exponent,
                 uncertainty_scale,
                 flags: flags | 0b0011_0000, // Bits 5 & 4 definitely 1
             };
-            let inf_uncert = SciDecimal {
+            let inf_uncert = Dec {
                 significand,
                 uncertainty,
                 exponent,
                 uncertainty_scale,
                 flags: (flags & !0b0010_0000) | 0b0001_0000, // Bit 5 definitely 0, bit 4 definitely 1
             };
-            let zer_uncert = SciDecimal {
+            let zer_uncert = Dec {
                 significand,
                 uncertainty: 0,
                 exponent,
                 uncertainty_scale,
                 flags: flags & !0b0011_0000, // Bits 5 & 4 definitely 0
             };
-            let fin_uncert = SciDecimal {
+            let fin_uncert = Dec {
                 significand,
                 uncertainty,
                 exponent,
