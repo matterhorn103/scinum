@@ -211,7 +211,7 @@ impl<const UNCERTAIN: bool> Dec128<UNCERTAIN> {
     /// let n = SciDecimal::new_with_uncertainty(251, 3, -3);
     /// assert_eq!(n.to_string(), "0.251(3)");
     /// ```
-    const fn new(number: i64, uncertainty: u32, exponent: i16) -> Dec128<UNCERTAIN> {
+    pub(crate) const fn new(number: i64, uncertainty: u32, exponent: i16) -> Dec128<UNCERTAIN> {
         let uncertainty = if !UNCERTAIN {
             debug_assert!(uncertainty == 0);
             0
@@ -398,14 +398,14 @@ impl Dec128<true> {
 impl<const UNCERTAIN: bool> Dec128<UNCERTAIN> {
     /// Returns the value of the `NaN` bit; `true` means the decimal must be a `NaN`.
     #[inline]
-    pub(crate) fn nan_bit(&self) -> bool {
+    pub(crate) const fn nan_bit(&self) -> bool {
         self.flags & 0b1000_0000 != 0
     }
 
     /// Returns the value of the non-finite bit; `true` means the decimal is +∞, −∞, or
     /// a `NaN`; on the other hand, `false` means the decimal is definitely finite.
     #[inline]
-    pub(crate) fn nonfinite_bit(&self) -> bool {
+    pub(crate) const fn nonfinite_bit(&self) -> bool {
         self.flags & 0b0100_0000 != 0
     }
 
@@ -418,12 +418,12 @@ impl<const UNCERTAIN: bool> Dec128<UNCERTAIN> {
     /// Note that the current stored value of the sign bit is returned even when the
     /// number is a `NaN` (and the value of the sign therefore moot).
     #[inline]
-    pub fn sign_bit(&self) -> bool {
+    pub const fn sign_bit(&self) -> bool {
         (self.flags & 0b0000_0001) != 0
     }
 
     #[inline]
-    pub fn signum(self) -> Self {
+    pub const fn signum(self) -> Self {
         if self.is_nan() {
             Self::NAN
         } else if self.sign_bit() {
@@ -442,7 +442,7 @@ impl<const UNCERTAIN: bool> Dec128<UNCERTAIN> {
     /// Note that the current stored value of the significand is returned even when the
     /// number is not finite (and the value of the significand therefore moot).
     #[inline]
-    pub fn significand(&self) -> u64 {
+    pub const fn significand(&self) -> u64 {
         self.significand
     }
 
@@ -455,7 +455,7 @@ impl<const UNCERTAIN: bool> Dec128<UNCERTAIN> {
     /// Note that the current stored value of the significand is returned even when the
     /// number is not finite (and the value of the significand therefore moot).
     #[inline]
-    pub fn signed_significand(&self) -> i64 {
+    pub const fn signed_significand(&self) -> i64 {
         if self.sign_bit() {
             -(self.significand as i64)
         } else {
@@ -471,13 +471,13 @@ impl<const UNCERTAIN: bool> Dec128<UNCERTAIN> {
     /// Note that the current stored value of the exponent is returned even when the
     /// number is not finite (and the value of the exponent therefore moot).
     #[inline]
-    pub fn exponent(&self) -> i16 {
+    pub const fn exponent(&self) -> i16 {
         self.exponent
     }
 
     /// Returns the number without its uncertainty.
     #[inline]
-    pub fn number(&self) -> Dec128<false> {
+    pub const fn number(&self) -> Dec128<false> {
         self.into_certain()
         // Set uncertainty NaN/inf flags to 1 to uphold invariant
         //flags: self.flags | 0b0011_0000,
@@ -495,7 +495,7 @@ impl<const UNCERTAIN: bool> Dec128<UNCERTAIN> {
     ///
     /// - `NaN` → `NaN`
     #[inline]
-    pub fn uncertainty(&self) -> Dec128<false> {
+    pub const fn uncertainty(&self) -> Dec128<false> {
         if self.uncertainty_is_nan() {
             Dec128::NAN
         } else if self.uncertainty_is_infinite() {
@@ -508,7 +508,7 @@ impl<const UNCERTAIN: bool> Dec128<UNCERTAIN> {
                 uncertainty_scale: 0,
                 flags: 0x00,
                 exponent: self.exponent + self.uncertainty_scale as i16,
-                significand: self.uncertainty.into(),
+                significand: self.uncertainty as u64,
             }
         }
     }
@@ -583,14 +583,14 @@ impl<const UNCERTAIN: bool> Dec128<UNCERTAIN> {
 impl<const UNCERTAIN: bool> Dec128<UNCERTAIN> {
     /// Returns `true` if the number is `NaN` and `false` otherwise.
     #[inline]
-    pub fn is_nan(self) -> bool {
+    pub const fn is_nan(self) -> bool {
         self.nan_bit()
     }
 
     /// Returns `true` if the number is positive infinity or negative infinity and
     /// `false` otherwise.
     #[inline]
-    pub fn is_infinite(self) -> bool {
+    pub const fn is_infinite(self) -> bool {
         // The NaN flag overrides the infinity flag i.e. if a `SciDecimal` has
         // both `1` then it is considered a NaN and therefore *not infinite*.
         // We therefore have to compare against both bits
@@ -599,7 +599,7 @@ impl<const UNCERTAIN: bool> Dec128<UNCERTAIN> {
 
     /// Returns `true` if the number is neither infinite nor `NaN`.
     #[inline]
-    pub fn is_finite(self) -> bool {
+    pub const fn is_finite(self) -> bool {
         // It is an invariant that we make sure to uphold that any `NaN` has bit 6 = 1
         self.flags & 0b0100_0000 == 0
     }
@@ -607,7 +607,7 @@ impl<const UNCERTAIN: bool> Dec128<UNCERTAIN> {
     /// Returns true if the `SciDecimal` is equal to zero, regardless of any
     /// uncertainty.
     #[inline]
-    pub fn is_zero(&self) -> bool {
+    pub const fn is_zero(&self) -> bool {
         if !self.is_finite() {
             false
         } else {
@@ -617,7 +617,7 @@ impl<const UNCERTAIN: bool> Dec128<UNCERTAIN> {
 
     /// Returns `true` if the number is neither zero, infinite, or `NaN`.
     #[inline]
-    pub fn is_normal(self) -> bool {
+    pub const fn is_normal(self) -> bool {
         self.is_finite() && self.significand != 0
     }
 
@@ -640,7 +640,7 @@ impl<const UNCERTAIN: bool> Dec128<UNCERTAIN> {
     ///
     /// - `NaN` → `false`
     #[inline]
-    pub fn is_exact(&self) -> bool {
+    pub const fn is_exact(&self) -> bool {
         self.uncertainty_is_zero()
     }
 
@@ -655,13 +655,13 @@ impl<const UNCERTAIN: bool> Dec128<UNCERTAIN> {
     /// zero, and it can be "certain" yet "inexact", as `NaN` and infinities always
     /// have an uncertainty of `NaN`.
     #[inline]
-    pub fn is_certain(&self) -> bool {
+    pub const fn is_certain(&self) -> bool {
         !UNCERTAIN
     }
 
     /// Returns `true` if the uncertainty is `NaN` and `false` otherwise.
     #[inline]
-    pub fn uncertainty_is_nan(self) -> bool {
+    pub const fn uncertainty_is_nan(self) -> bool {
         // Any `NaN` or inf will have set this bit to 1, because it's an invariant we
         // uphold
         self.flags & 0b0010_0000 != 0
@@ -669,7 +669,7 @@ impl<const UNCERTAIN: bool> Dec128<UNCERTAIN> {
 
     /// Returns `true` if the uncertainty is (positive) infinity and `false` otherwise.
     #[inline]
-    pub fn uncertainty_is_infinite(self) -> bool {
+    pub const fn uncertainty_is_infinite(self) -> bool {
         // If the number is `NaN` or inf these bits will have been set to 11, because
         // it's an invariant we uphold
         self.flags & 0b0011_0000 == 0b0001_0000
@@ -677,7 +677,7 @@ impl<const UNCERTAIN: bool> Dec128<UNCERTAIN> {
 
     /// Returns `true` if the uncertainty is neither infinite nor `NaN`.
     #[inline]
-    pub fn uncertainty_is_finite(self) -> bool {
+    pub const fn uncertainty_is_finite(self) -> bool {
         // It is an invariant that we make sure to uphold that any `NaN` or inf, and
         // anything with a `NaN` uncertainty, has bit 4 = 1
         self.flags & 0b0001_0000 == 0
@@ -685,13 +685,13 @@ impl<const UNCERTAIN: bool> Dec128<UNCERTAIN> {
 
     /// Returns `true` if the uncertainty is neither zero, infinite, or `NaN`.
     #[inline]
-    pub fn uncertainty_is_normal(self) -> bool {
+    pub const fn uncertainty_is_normal(self) -> bool {
         self.uncertainty_is_finite() && self.uncertainty != 0
     }
 
     /// Returns `true` if the uncertainty is equal to zero.
     #[inline]
-    pub fn uncertainty_is_zero(&self) -> bool {
+    pub const fn uncertainty_is_zero(&self) -> bool {
         if !self.is_finite() {
             false
         } else {
@@ -702,7 +702,7 @@ impl<const UNCERTAIN: bool> Dec128<UNCERTAIN> {
     /// Returns the floating point category of the number. If only one property is going
     /// to be tested, it is generally faster to use the specific predicate instead.
     #[inline]
-    pub fn classify(self) -> FpCategory {
+    pub const fn classify(self) -> FpCategory {
         if self.nan_bit() {
             FpCategory::Nan
         } else if self.nonfinite_bit() {
@@ -718,47 +718,47 @@ impl<const UNCERTAIN: bool> Dec128<UNCERTAIN> {
 /// Methods for setting flag patterns.
 impl<const UNCERTAIN: bool> Dec128<UNCERTAIN> {
     #[inline]
-    pub(crate) fn set_nan(&mut self) {
+    pub(crate) const fn set_nan(&mut self) {
         // Bits 4-7 must be 1, that's an invariant we commit to
         // We could set the whole byte to 1s to match `SciDecimal::NAN`, but no need
         self.flags = self.flags | 0xF0
     }
 
     #[inline]
-    pub(crate) fn set_inf(&mut self) {
+    pub(crate) const fn set_inf(&mut self) {
         // Uncertainty must be NaN whenever the number is infinity - that's an invariant
         // we commit to
         self.flags = self.flags | 0x70
     }
 
     #[inline]
-    pub(crate) fn set_neg(&mut self) {
+    pub(crate) const fn set_neg(&mut self) {
         self.flags = self.flags | 0x01
     }
 
     #[inline]
-    pub(crate) fn set_pos(&mut self) {
+    pub(crate) const fn set_pos(&mut self) {
         self.flags = self.flags & !0x01
     }
 
     #[inline]
-    pub(crate) fn set_uncertainty_nan(&mut self) {
+    pub(crate) const fn set_uncertainty_nan(&mut self) {
         // Bit 4 must also be 1 when the uncertainty is NaN, that's an invariant
         self.flags = self.flags | 0x30
     }
 
     #[inline]
-    pub(crate) fn set_uncertainty_inf(&mut self) {
+    pub(crate) const fn set_uncertainty_inf(&mut self) {
         self.flags = self.flags | 0x10
     }
 
     /// Computes the absolute value of the decimal. Returns Float::nan() if the number is Float::nan().
     #[inline]
-    pub fn abs(self) -> Self {
+    pub const fn abs(self) -> Self {
         if self.is_nan() {
             Self::NAN
         } else {
-            let mut x = self.to_owned();
+            let mut x = self;
             x.set_pos();
             x
         }
@@ -777,7 +777,7 @@ impl<const UNCERTAIN: bool> Dec128<UNCERTAIN> {
     /// - when going from certain to uncertain, the uncertainty of the result will be 0
     /// - when going from uncertain to certain, the uncertainty will be discarded
     #[inline]
-    pub fn into_generic<const U: bool>(self) -> Dec128<U> {
+    pub const fn into_generic<const U: bool>(self) -> Dec128<U> {
         if U | !self.is_finite() {
             // Bit patterns of `NaN` and infinities always remain unchanged regardless
             // Then:
@@ -808,7 +808,7 @@ impl<const UNCERTAIN: bool> Dec128<UNCERTAIN> {
     ///
     /// The bit patterns of `NaN` and infinities remain unchanged.
     #[inline]
-    pub fn into_certain(self) -> Dec128<false> {
+    pub const fn into_certain(self) -> Dec128<false> {
         self.into_generic()
     }
 
@@ -818,7 +818,7 @@ impl<const UNCERTAIN: bool> Dec128<UNCERTAIN> {
     /// If the number is `NaN` or an infinity, the uncertainty will be `NaN`.
     /// Otherwise, the result will be exact, with an uncertainty of 0.
     #[inline]
-    pub fn into_uncertain(self) -> Dec128<true> {
+    pub const fn into_uncertain(self) -> Dec128<true> {
         self.into_generic()
     }
 
