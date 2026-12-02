@@ -136,12 +136,12 @@ pub use rounding::RoundingMode;
 pub use scicast::{CheckedSciCast, CheckedSciCastFrom, SciCast, SciCastFrom};
 pub use scinum::SciNum;
 
-#[cfg(feature = "scidecimal")]
-mod scidecimal;
-#[cfg(feature = "scidecimal")]
-pub use scidecimal::scidecimal::SciDecimal;
+#[cfg(feature = "decimal")]
+mod decimal;
+#[cfg(feature = "decimal")]
+pub use decimal::{Decimal, SciDecimal};
 
-#[cfg(feature = "scifloat")]
-mod scifloat;
-#[cfg(feature = "scifloat")]
-pub use scifloat::scifloat::SciFloat;
+#[cfg(feature = "float")]
+mod binary;
+#[cfg(feature = "float")]
+pub use binary::scifloat::SciFloat;

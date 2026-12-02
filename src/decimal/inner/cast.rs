@@ -3,24 +3,26 @@
 use std::cmp::Ordering;
 
 use bigdecimal::BigDecimal;
-use num_traits::{Float, FromPrimitive, NumCast, ToPrimitive, Zero};
+use num_traits::{FromPrimitive, NumCast, ToPrimitive};
 use rust_decimal::Decimal;
 
 use crate::{
-    RoundingMode, SciDecimal, SciNum,
+    RoundingMode,
     scicast::{CheckedSciCast, SciCast},
 };
 
-#[cfg(feature = "scifloat")]
-use crate::SciFloat;
+use super::Dec128;
+
+#[cfg(feature = "float")]
+use crate::{SciFloat, SciNum};
 
 // No-op casting from integers
 
 macro_rules! impl_from_int {
     ($T:ty) => {
-        impl From<$T> for SciDecimal {
+        impl<const UNCERTAIN: bool> From<$T> for Dec128<UNCERTAIN> {
             fn from(t: $T) -> Self {
-                Self::new(t.into(), 0)
+                Self::new_exact(t.into(), 0)
             }
         }
     };
@@ -35,43 +37,42 @@ impl_from_int!(u32);
 
 // Casting to SciDecimal from other types with SciCast
 
-impl SciCast<SciDecimal> for f64 {
-    fn cast(self) -> SciDecimal {
+impl<const UNCERTAIN: bool> SciCast<Dec128<UNCERTAIN>> for f64 {
+    fn cast(self) -> Dec128<UNCERTAIN> {
         lexical::to_string(self)
             .parse()
             .expect("All possible f64 values are representable as a SciDecimal")
     }
 }
 
-#[cfg(feature = "scifloat")]
-impl SciCast<SciDecimal> for SciFloat {
-    fn cast(self) -> SciDecimal {
-        self.number()
-            .cast()
-            .with_uncertainty(self.uncertainty().cast())
+#[cfg(feature = "float")]
+impl SciCast<Dec128<true>> for SciFloat {
+    fn cast(self) -> Dec128<true> {
+        let exact: Dec128<true> = self.number().cast();
+        exact.with_uncertainty(self.uncertainty().cast())
     }
 }
 
-impl SciCast<SciDecimal> for BigDecimal {
+impl<const UNCERTAIN: bool> SciCast<Dec128<UNCERTAIN>> for BigDecimal {
     // BigDecimal has:
     // - up to 2^63 digits of precision (more than SciDecimal)
     // - i64 exponent and corresponding range (bigger than SciDecimal)
     // - no -0, no inf, no NaN
 
-    fn cast(self) -> SciDecimal {
+    fn cast(self) -> Dec128<UNCERTAIN> {
         self.to_scientific_notation()
             .parse()
             .expect("We can assume BigDecimal formats numbers correctly")
     }
 }
 
-impl SciCast<SciDecimal> for Decimal {
+impl<const UNCERTAIN: bool> SciCast<Dec128<UNCERTAIN>> for Decimal {
     // Decimal has:
     // - up to 28 digits of precision (more than SciDecimal)
     // - an exponent range of 28 (much smaller than SciDecimal)
     // - no -0, no inf, no NaN
 
-    fn cast(self) -> SciDecimal {
+    fn cast(self) -> Dec128<UNCERTAIN> {
         let mut exponent = -(self.scale() as i16);
         let signed_significand = self.mantissa();
         let negative = signed_significand.is_negative();
@@ -84,7 +85,7 @@ impl SciCast<SciDecimal> for Decimal {
                 (significand >> excess_places) as u64
             }
         };
-        let unrounded = SciDecimal {
+        let unrounded = Dec128 {
             uncertainty: 0,
             uncertainty_scale: 0,
             flags: negative as u8,
@@ -101,11 +102,11 @@ impl SciCast<SciDecimal> for Decimal {
 
 // Casting to other types from SciDecimal with SciCast
 
-impl SciCast<f64> for SciDecimal {
+impl<const UNCERTAIN: bool> SciCast<f64> for Dec128<UNCERTAIN> {
     fn cast(self) -> f64 {
         if self.is_nan() {
             f64::NAN
-        } else if self.inf_bit() {
+        } else if self.nonfinite_bit() {
             if self.sign_bit() {
                 f64::NEG_INFINITY
             } else {
@@ -126,7 +127,7 @@ impl SciCast<f64> for SciDecimal {
     }
 }
 
-impl CheckedSciCast<BigDecimal> for SciDecimal {
+impl<const UNCERTAIN: bool> CheckedSciCast<BigDecimal> for Dec128<UNCERTAIN> {
     // Can't implement SciCast at all because the max/min values of BigDecimal
     // that +inf/-inf would have to cast to are ridiculous
     //
@@ -138,7 +139,7 @@ impl CheckedSciCast<BigDecimal> for SciDecimal {
     fn checked_cast(self) -> Option<BigDecimal> {
         if self.is_nan() {
             None
-        } else if self.inf_bit() {
+        } else if self.nonfinite_bit() {
             None
         } else {
             Some(
@@ -150,7 +151,7 @@ impl CheckedSciCast<BigDecimal> for SciDecimal {
     }
 }
 
-impl SciCast<Decimal> for SciDecimal {
+impl<const UNCERTAIN: bool> SciCast<Decimal> for Dec128<UNCERTAIN> {
     // Decimal has:
     // - up to 28 digits of precision (more than SciDecimal)
     // - an exponent range of 28 (much smaller than SciDecimal)
@@ -174,7 +175,7 @@ impl SciCast<Decimal> for SciDecimal {
     }
 }
 
-impl CheckedSciCast<Decimal> for SciDecimal {
+impl<const UNCERTAIN: bool> CheckedSciCast<Decimal> for Dec128<UNCERTAIN> {
     fn checked_cast(self) -> Option<Decimal> {
         if self.is_nan() {
             None
@@ -195,13 +196,13 @@ impl CheckedSciCast<Decimal> for SciDecimal {
 
 // num_traits casting traits
 
-impl FromPrimitive for SciDecimal {
+impl<const UNCERTAIN: bool> FromPrimitive for Dec128<UNCERTAIN> {
     #[inline]
     fn from_i64(n: i64) -> Option<Self> {
         if n > Self::MAX_SIGNIFICAND_SIGNED {
             None
         } else {
-            Some(Self::new(n, 0))
+            Some(Self::new_exact(n, 0))
         }
     }
 
@@ -210,7 +211,7 @@ impl FromPrimitive for SciDecimal {
         if n > Self::MAX_SIGNIFICAND {
             None
         } else {
-            Some(Self::new(n as i64, 0))
+            Some(Self::new_exact(n as i64, 0))
         }
     }
 
@@ -219,7 +220,7 @@ impl FromPrimitive for SciDecimal {
     }
 }
 
-impl ToPrimitive for SciDecimal {
+impl<const UNCERTAIN: bool> ToPrimitive for Dec128<UNCERTAIN> {
     fn to_i64(&self) -> Option<i64> {
         if self.is_infinite() {
             return None;
@@ -242,7 +243,7 @@ impl ToPrimitive for SciDecimal {
 
     #[inline]
     fn to_u64(&self) -> Option<u64> {
-        if self.is_sign_negative() {
+        if self.sign_bit() {
             if self.is_zero() {
                 return Some(0);
             } else {
@@ -253,7 +254,7 @@ impl ToPrimitive for SciDecimal {
     }
 }
 
-impl NumCast for SciDecimal {
+impl<const UNCERTAIN: bool> NumCast for Dec128<UNCERTAIN> {
     fn from<T: ToPrimitive>(n: T) -> Option<Self> {
         if let Some(f) = n.to_f64() {
             Self::from_f64(f)
@@ -275,14 +276,16 @@ mod tests {
 
     use super::*;
 
+    type Dec = Dec128<true>;
+
     #[test]
     fn cast_f64() {
         // Special values first
-        assert_eq!(f64::cast_from(SciDecimal::ZERO), 0_f64);
-        assert_eq!(f64::cast_from(SciDecimal::NEG_ZERO), -0_f64);
-        assert_eq!(f64::cast_from(SciDecimal::INFINITY), f64::INFINITY);
-        assert_eq!(f64::cast_from(SciDecimal::NEG_INFINITY), f64::NEG_INFINITY);
-        assert!(f64::cast_from(SciDecimal::NAN).is_nan());
+        assert_eq!(f64::cast_from(Dec::ZERO), 0_f64);
+        assert_eq!(f64::cast_from(Dec::NEG_ZERO), -0_f64);
+        assert_eq!(f64::cast_from(Dec::INFINITY), f64::INFINITY);
+        assert_eq!(f64::cast_from(Dec::NEG_INFINITY), f64::NEG_INFINITY);
+        assert!(f64::cast_from(Dec::NAN).is_nan());
         // Binary floats may not always have the same string representation as
         // the original due to its inherent limitations as a format, but the
         // result of the cast should be identical to the f64 obtained either via
@@ -301,22 +304,22 @@ mod tests {
         ];
         for (s, f) in test_cases {
             assert_eq!(
-                f64::cast_from(SciDecimal::from_str(s).unwrap()),
+                f64::cast_from(Dec::from_str(s).unwrap()),
                 f64::from_str(s).unwrap()
             );
-            assert_eq!(f64::cast_from(SciDecimal::from_str(s).unwrap()), f);
+            assert_eq!(f64::cast_from(Dec::from_str(s).unwrap()), f);
         }
         // Check that uncertainty doesn't hinder casting
-        let d = SciDecimal::new_with_uncertainty(123456, 789, -4);
+        let d = Dec::new_uncertain(123456, 789, -4);
         assert_eq!(f64::cast_from(d), 12.3456_f64);
     }
 
     #[test]
     fn cast_from_f64() {
-        assert_eq!(SciDecimal::cast_from(2.5e5_f64), SciDecimal::new(25, 4));
+        assert_eq!(Dec::cast_from(2.5e5_f64), Dec::new_exact(25, 4));
         assert_eq!(
-            SciDecimal::cast_from(f64::MIN_POSITIVE),
-            SciDecimal::from_str("2.225073858507201e-308").unwrap()
+            Dec::cast_from(f64::MIN_POSITIVE),
+            Dec::from_str("2.225073858507201e-308").unwrap()
         )
     }
 }

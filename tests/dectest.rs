@@ -63,7 +63,8 @@ fn dectest_base() {
             continue;
         }
         let operation = split.next().unwrap();
-        let operand = SciDecimal::from_str(split.next().unwrap()).unwrap_or(SciDecimal::NAN); // Tests expect NaN when parsing fails
+        let operand =
+            SciDecimal::from_str(split.next().unwrap()).unwrap_or(SciDecimal::NAN); // Tests expect NaN when parsing fails
         split.next();
         let result = split.next().unwrap();
         let eq = match operation.to_lowercase().as_str() {

@@ -1,7 +1,5 @@
 //! Functions for calculating uncertainties.
 
-use num_traits::Float;
-
 // From Wikipedia https://en.wikipedia.org/wiki/Propagation_of_uncertainty#Example_formulae:
 //
 // For any non-linear differentiable function of two variables f(a, b), where σ_a
@@ -40,24 +38,69 @@ pub(crate) fn uncertainty_fn_generator<N, A, B>(
     partderiv_b: B,
 ) -> impl Fn(N, N, N, N, N) -> N
 where
-    N: Float,
+    N: MinimumOps,
     A: Fn(N, N) -> N,
     B: Fn(N, N) -> N,
 {
     move |a, b, σ_a, σ_b, ρ_ab| {
         let dfda = partderiv_a(a, b);
         let dfdb = partderiv_b(a, b);
-        let term_a = dfda.abs().powi(2) * σ_a.powi(2);
-        let term_b = dfdb.abs().powi(2) * σ_b.powi(2);
+        let term_a = dfda.abs().sq() * σ_a.sq();
+        let term_b = dfdb.abs().sq() * σ_b.sq();
         let term_ρ = if ρ_ab.is_zero() {
-            N::zero()
+            N::ZERO
         } else {
             let σ_ab = ρ_ab * σ_a * σ_b;
-            N::from(2).expect("All floats can represent 2") * dfda * dfdb * σ_ab
+            N::TWO * dfda * dfdb * σ_ab
         };
         let variance = term_a + term_b + term_ρ;
         let stddev = variance.sqrt();
         stddev
+    }
+}
+
+/// A trait that types need to implement in order to be usable in [`uncertainty_fn_generator`].
+pub(crate) trait MinimumOps:
+    Sized + Copy + std::ops::Add<Output = Self> + std::ops::Mul<Output = Self>
+{
+    /// The type's representation of zero.
+    const ZERO: Self;
+
+    /// The type's representation of two.
+    const TWO: Self;
+
+    /// Returns the absolute value of `self`.
+    fn abs(self) -> Self;
+
+    /// Raises `self` to the power of two.
+    fn sq(self) -> Self;
+
+    /// Takes the square root of `self`.
+    fn sqrt(self) -> Self;
+
+    /// Returns `true` if `self` is equal to zero.
+    fn is_zero(&self) -> bool;
+}
+
+impl MinimumOps for f64 {
+    const ZERO: f64 = 0_f64;
+
+    const TWO: f64 = 2_f64;
+
+    fn abs(self) -> Self {
+        self.abs()
+    }
+
+    fn sq(self) -> Self {
+        self.powi(2)
+    }
+
+    fn sqrt(self) -> Self {
+        self.sqrt()
+    }
+
+    fn is_zero(&self) -> bool {
+        *self == 0.0
     }
 }
 

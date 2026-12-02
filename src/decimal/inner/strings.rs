@@ -1,15 +1,17 @@
 //! String-related methods and trait implementations for [`SciDecimal`].
 
-use core::fmt;
+use std::fmt::Display;
 use std::str::FromStr;
 
 use bigdecimal::BigDecimal;
 use num_traits::{Num, Zero};
 
 use crate::parse::*;
-use crate::{RoundingMode, SciDecimal, SciNum, SciNumError, scicast::SciCast};
+use crate::{RoundingMode, SciNum, SciNumError, scicast::SciCast};
 
-impl FromStr for SciDecimal {
+use super::Dec128;
+
+impl<const UNCERTAIN: bool> FromStr for Dec128<UNCERTAIN> {
     type Err = SciNumError;
 
     /// Parses a string and attempts to create a corresponding `SciDecimal`.
@@ -56,7 +58,7 @@ impl FromStr for SciDecimal {
     ///
     /// ## Notation of uncertainty
     ///
-    /// Uncertainties can be written using one of two notations:
+    /// Decties can be written using one of two notations:
     ///
     /// 1. As a suffixed second number separated from the first by either `"+/-"` or
     ///    `"±"` (U+00B1 ± PLUS-MINUS SIGN) e.g. `"47.2+/-0.6"` or `"7.29e5±2.1e4"`
@@ -98,8 +100,8 @@ impl FromStr for SciDecimal {
     /// grammar:
     ///
     /// ```
-    /// NumericString  ::= Sign? ( Inf | NaN | Number | UncertainNumber )
-    /// UncertainNumber ::= Decimal ShortUncert Exp? | Number FullUncert
+    /// NumericString  ::= Sign? ( Inf | NaN | Number | DecNumber )
+    /// DecNumber ::= Decimal ShortUncert Exp? | Number FullUncert
     /// Number ::= Decimal Exp?
     /// Decimal ::= ( Digits | Digits Separator Digits? | Digits? Separator Digits )
     /// ShortUncert ::= '(' Digits ')'
@@ -155,7 +157,7 @@ impl FromStr for SciDecimal {
             Some(0x53) | Some(0x73) | Some(0x4E) | Some(0x6E) => {
                 // S or s or N or n (sNaN or NaN)
                 return match parse_nan(&mut bytes) {
-                    Ok(_) => Ok(SciDecimal::NAN), // We don't support signalling NaN or payloads, so we drop them
+                    Ok(_) => Ok(Self::NAN), // We don't support signalling NaN or payloads, so we drop them
                     Err(_) => Err(SciNumError::Parse(s.into())),
                 };
             }
@@ -163,9 +165,9 @@ impl FromStr for SciDecimal {
                 // I or i or ∞
                 return parse_inf(&mut bytes).map(|_| {
                     if sign {
-                        SciDecimal::NEG_INFINITY
+                        Self::NEG_INFINITY
                     } else {
-                        SciDecimal::INFINITY
+                        Self::INFINITY
                     }
                 });
             }
@@ -193,7 +195,7 @@ impl FromStr for SciDecimal {
         // 3. There remains something else, which means the string was invalid
         // In any case we have definitely finished parsing the number
         let mut num = {
-            SciDecimal {
+            Self {
                 uncertainty: uncert_digits.unwrap_or_default(),
                 uncertainty_scale: 0,
                 flags: sign as u8,
@@ -205,14 +207,14 @@ impl FromStr for SciDecimal {
             Some(0x2B) => {
                 // +/- for long-form uncertainty
                 _ = bytes.split_off(..3);
-                Some(SciDecimal::from_str(
+                Some(Self::from_str(
                     str::from_utf8(bytes).expect("Was originally a str"),
                 )?)
             }
             Some(0xC2) => {
                 // ± for long-form uncertainty
                 _ = bytes.split_off(..2);
-                Some(SciDecimal::from_str(
+                Some(Self::from_str(
                     str::from_utf8(bytes).expect("Was originally a str"),
                 )?)
             }
@@ -220,7 +222,7 @@ impl FromStr for SciDecimal {
             None => None,
         };
         if let Some(u) = uncert {
-            num = num.with_uncertainty(u);
+            num = num.with_uncertainty(u.into_certain()).into_generic();
         };
         // Might have up 19 sf of precision
         if num.sf() > 16 {
@@ -231,18 +233,18 @@ impl FromStr for SciDecimal {
     }
 }
 
-impl Num for SciDecimal {
-    type FromStrRadixErr = SciNumError;
+//impl<const UNCERTAIN: bool> Num for Dec128<UNCERTAIN> {
+//    type FromStrRadixErr = SciNumError;
+//
+//    fn from_str_radix(str: &str, radix: u32) -> Result<Self, SciNumError> {
+//        // For now, just make use of the BigDecimal implementation
+//        let dec = BigDecimal::from_str_radix(str, radix)
+//            .or(Err(SciNumError::Parse(format!("Couldn't parse {}", str))))?;
+//        Ok(dec.cast())
+//    }
+//}
 
-    fn from_str_radix(str: &str, radix: u32) -> Result<Self, SciNumError> {
-        // For now, just make use of the BigDecimal implementation
-        let dec = BigDecimal::from_str_radix(str, radix)
-            .or(Err(SciNumError::Parse(format!("Couldn't parse {}", str))))?;
-        Ok(dec.cast())
-    }
-}
-
-impl fmt::Display for SciDecimal {
+impl<const UNCERTAIN: bool> Display for Dec128<UNCERTAIN> {
     /// Formats the number using the given formatter.
     ///
     /// Scientific notation is used if:
@@ -272,13 +274,13 @@ impl fmt::Display for SciDecimal {
     /// // 81700 with 5 sf
     /// assert_eq!(SciDecimal::new(81700, 0).to_string(), "81700");
     /// ```
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         // Handle NaN
         if self.is_nan() {
             return write!(f, "NaN");
         }
         // Handle infinities
-        if self.inf_bit() {
+        if self.nonfinite_bit() {
             return write!(
                 f,
                 "{}inf",
@@ -296,7 +298,7 @@ impl fmt::Display for SciDecimal {
     }
 }
 
-impl SciDecimal {
+impl<const UNCERTAIN: bool> Dec128<UNCERTAIN> {
     pub fn to_scientific_string(&self) -> String {
         // Handle NaN
         if self.is_nan() {
@@ -309,7 +311,7 @@ impl SciDecimal {
             String::new()
         };
         // Handle infinities
-        if self.inf_bit() {
+        if self.nonfinite_bit() {
             return format!("{}inf", sign);
         }
         let uncertainty = if self.is_exact() {
@@ -339,7 +341,7 @@ impl SciDecimal {
             String::new()
         };
         // Handle infinities
-        if self.inf_bit() {
+        if self.nonfinite_bit() {
             return format!("{sign}inf");
         }
         // Handle zeros
@@ -395,261 +397,177 @@ macro_rules! sci {
 mod tests {
     use super::*;
 
+    type Dec = Dec128<true>;
+
     #[test]
     fn from_str_integer() {
         // Integer
-        assert_eq!(SciDecimal::from_str("42").unwrap(), SciDecimal::new(42, 0));
+        assert_eq!(Dec::from_str("42").unwrap(), Dec::new_exact(42, 0));
         // Zero
-        assert_eq!(SciDecimal::from_str("0").unwrap(), SciDecimal::ZERO);
+        assert_eq!(Dec::from_str("0").unwrap(), Dec::ZERO);
     }
 
     #[test]
     fn from_str_fraction() {
         // Decimal
-        assert_eq!(
-            SciDecimal::from_str("0.0859").unwrap(),
-            SciDecimal::new(859, -4)
-        );
+        assert_eq!(Dec::from_str("0.0859").unwrap(), Dec::new_exact(859, -4));
         // Decimal without integral part before decimal point
-        assert_eq!(
-            SciDecimal::from_str(".0859").unwrap(),
-            SciDecimal::new(859, -4)
-        );
+        assert_eq!(Dec::from_str(".0859").unwrap(), Dec::new_exact(859, -4));
         // Integer with decimal point but no fractional part after decimal point
-        assert_eq!(
-            SciDecimal::from_str("017.").unwrap(),
-            SciDecimal::new(17, 0)
-        );
+        assert_eq!(Dec::from_str("017.").unwrap(), Dec::new_exact(17, 0));
         // Negative decimal
-        assert_eq!(
-            SciDecimal::from_str("-3.14").unwrap(),
-            SciDecimal::new(-314, -2)
-        );
+        assert_eq!(Dec::from_str("-3.14").unwrap(), Dec::new_exact(-314, -2));
         // Positive decimal but with explicit plus sign
-        assert_eq!(
-            SciDecimal::from_str("+3.14").unwrap(),
-            SciDecimal::new(314, -2)
-        );
+        assert_eq!(Dec::from_str("+3.14").unwrap(), Dec::new_exact(314, -2));
         // Small number but not scientific notation
         assert_eq!(
-            SciDecimal::from_str("0.0000000000000000000000000022250738585072").unwrap(),
-            SciDecimal::new(22250738585072, -40)
+            Dec::from_str("0.0000000000000000000000000022250738585072").unwrap(),
+            Dec::new_exact(22250738585072, -40)
         );
     }
 
     #[test]
     fn from_str_scientific() {
         // Scientific notation
-        assert_eq!(
-            SciDecimal::from_str("1.5e8").unwrap(),
-            SciDecimal::new(15, 7)
-        );
+        assert_eq!(Dec::from_str("1.5e8").unwrap(), Dec::new_exact(15, 7));
         // Scientific notation with negative exponent
-        assert_eq!(
-            SciDecimal::from_str("2e-5").unwrap(),
-            SciDecimal::new(2, -5)
-        );
+        assert_eq!(Dec::from_str("2e-5").unwrap(), Dec::new_exact(2, -5));
         // Scientific notation with positive exponent with explicit plus sign
-        assert_eq!(SciDecimal::from_str("2e+5").unwrap(), SciDecimal::new(2, 5));
+        assert_eq!(Dec::from_str("2e+5").unwrap(), Dec::new_exact(2, 5));
         // Negative number with positive exponent
-        assert_eq!(
-            SciDecimal::from_str("-6.022e6").unwrap(),
-            SciDecimal::new(-6022, 3)
-        );
+        assert_eq!(Dec::from_str("-6.022e6").unwrap(), Dec::new_exact(-6022, 3));
         // Large exponents
+        assert_eq!(Dec::from_str("1.5e18").unwrap(), Dec::new_exact(15, 17));
         assert_eq!(
-            SciDecimal::from_str("1.5e18").unwrap(),
-            SciDecimal::new(15, 17)
-        );
-        assert_eq!(
-            SciDecimal::from_str("-6.022e23").unwrap(),
-            SciDecimal::new(-6022, 20)
+            Dec::from_str("-6.022e23").unwrap(),
+            Dec::new_exact(-6022, 20)
         );
         // Capital E for exponent
-        assert_eq!(
-            SciDecimal::from_str("1.5E8").unwrap(),
-            SciDecimal::new(15, 7)
-        );
+        assert_eq!(Dec::from_str("1.5E8").unwrap(), Dec::new_exact(15, 7));
     }
 
     #[test]
     fn from_str_rounding() {
         // 16 significant figures must always be fine
         assert_eq!(
-            SciDecimal::from_str("0.5293040185492948").unwrap(),
-            SciDecimal::new(5293040185492948, -16)
+            Dec::from_str("0.5293040185492948").unwrap(),
+            Dec::new_exact(5293040185492948, -16)
         );
         // Excess precision should be rounded to 16 sf
         assert_eq!(
-            SciDecimal::from_str("0.529304018549294841").unwrap(),
-            SciDecimal::new(5293040185492948, -16)
+            Dec::from_str("0.529304018549294841").unwrap(),
+            Dec::new_exact(5293040185492948, -16)
         );
         // Rounding should use HalfToEven strategy
         assert_eq!(
-            SciDecimal::from_str("0.52930401854929485").unwrap(),
-            SciDecimal::new(5293040185492948, -16)
+            Dec::from_str("0.52930401854929485").unwrap(),
+            Dec::new_exact(5293040185492948, -16)
         );
         assert_eq!(
-            SciDecimal::from_str("0.52930401854929475").unwrap(),
-            SciDecimal::new(5293040185492948, -16)
+            Dec::from_str("0.52930401854929475").unwrap(),
+            Dec::new_exact(5293040185492948, -16)
         );
     }
 
     #[test]
     fn from_str_special() {
         // NaNs
-        assert!(SciDecimal::from_str("NaN").unwrap().is_nan());
-        assert!(SciDecimal::from_str("nan").unwrap().is_nan());
+        assert!(Dec::from_str("NaN").unwrap().is_nan());
+        assert!(Dec::from_str("nan").unwrap().is_nan());
         // Signalling NaN
-        assert!(SciDecimal::from_str("sNaN").unwrap().is_nan());
+        assert!(Dec::from_str("sNaN").unwrap().is_nan());
         // Infinities, all cases, all signs
-        assert_eq!(SciDecimal::from_str("inf").unwrap(), SciDecimal::INFINITY);
-        assert_eq!(SciDecimal::from_str("+inf").unwrap(), SciDecimal::INFINITY);
-        assert_eq!(
-            SciDecimal::from_str("-inf").unwrap(),
-            SciDecimal::NEG_INFINITY
-        );
-        assert_eq!(SciDecimal::from_str("Inf").unwrap(), SciDecimal::INFINITY);
-        assert_eq!(SciDecimal::from_str("+Inf").unwrap(), SciDecimal::INFINITY);
-        assert_eq!(
-            SciDecimal::from_str("-Inf").unwrap(),
-            SciDecimal::NEG_INFINITY
-        );
-        assert_eq!(
-            SciDecimal::from_str("infinity").unwrap(),
-            SciDecimal::INFINITY
-        );
-        assert_eq!(
-            SciDecimal::from_str("+infinity").unwrap(),
-            SciDecimal::INFINITY
-        );
-        assert_eq!(
-            SciDecimal::from_str("-infinity").unwrap(),
-            SciDecimal::NEG_INFINITY
-        );
-        assert_eq!(
-            SciDecimal::from_str("Infinity").unwrap(),
-            SciDecimal::INFINITY
-        );
-        assert_eq!(
-            SciDecimal::from_str("+Infinity").unwrap(),
-            SciDecimal::INFINITY
-        );
-        assert_eq!(
-            SciDecimal::from_str("-Infinity").unwrap(),
-            SciDecimal::NEG_INFINITY
-        );
+        assert_eq!(Dec::from_str("inf").unwrap(), Dec::INFINITY);
+        assert_eq!(Dec::from_str("+inf").unwrap(), Dec::INFINITY);
+        assert_eq!(Dec::from_str("-inf").unwrap(), Dec::NEG_INFINITY);
+        assert_eq!(Dec::from_str("Inf").unwrap(), Dec::INFINITY);
+        assert_eq!(Dec::from_str("+Inf").unwrap(), Dec::INFINITY);
+        assert_eq!(Dec::from_str("-Inf").unwrap(), Dec::NEG_INFINITY);
+        assert_eq!(Dec::from_str("infinity").unwrap(), Dec::INFINITY);
+        assert_eq!(Dec::from_str("+infinity").unwrap(), Dec::INFINITY);
+        assert_eq!(Dec::from_str("-infinity").unwrap(), Dec::NEG_INFINITY);
+        assert_eq!(Dec::from_str("Infinity").unwrap(), Dec::INFINITY);
+        assert_eq!(Dec::from_str("+Infinity").unwrap(), Dec::INFINITY);
+        assert_eq!(Dec::from_str("-Infinity").unwrap(), Dec::NEG_INFINITY);
     }
 
     #[test]
     fn from_str_diagnostic_nan() {
         // NaN with diagnostic info
-        assert!(SciDecimal::from_str("NaN8275").unwrap().is_nan());
+        assert!(Dec::from_str("NaN8275").unwrap().is_nan());
         // Signalling NaN with diagnostic info
-        assert!(SciDecimal::from_str("sNaN8275").unwrap().is_nan());
+        assert!(Dec::from_str("sNaN8275").unwrap().is_nan());
     }
 
     #[test]
     fn from_str_additional_chars() {
         // Decimal comma is accepted
-        assert_eq!(
-            SciDecimal::from_str("3,14").unwrap(),
-            SciDecimal::new(314, -2)
-        );
+        assert_eq!(Dec::from_str("3,14").unwrap(), Dec::new_exact(314, -2));
         // Underscore separator is accepted in all parts of the number
         // In integral part
         assert_eq!(
-            SciDecimal::from_str("9_876_543.21").unwrap(),
-            SciDecimal::new(987654321, -2)
+            Dec::from_str("9_876_543.21").unwrap(),
+            Dec::new_exact(987654321, -2)
         );
         // In fractional part
         assert_eq!(
-            SciDecimal::from_str("9.876_543_21").unwrap(),
-            SciDecimal::new(987654321, -8)
+            Dec::from_str("9.876_543_21").unwrap(),
+            Dec::new_exact(987654321, -8)
         );
         // In shorthand uncertainty
         assert_eq!(
-            SciDecimal::from_str("9.876_54(3_21)").unwrap(),
-            SciDecimal::new_with_uncertainty(987654, 321, -5)
+            Dec::from_str("9.876_54(3_21)").unwrap(),
+            Dec::new_uncertain(987654, 321, -5)
         );
         // Unicode symbol for infinity works
-        assert_eq!(SciDecimal::from_str("∞").unwrap(), SciDecimal::INFINITY);
-        assert_eq!(SciDecimal::from_str("+∞").unwrap(), SciDecimal::INFINITY);
-        assert_eq!(
-            SciDecimal::from_str("-∞").unwrap(),
-            SciDecimal::NEG_INFINITY
-        );
+        assert_eq!(Dec::from_str("∞").unwrap(), Dec::INFINITY);
+        assert_eq!(Dec::from_str("+∞").unwrap(), Dec::INFINITY);
+        assert_eq!(Dec::from_str("-∞").unwrap(), Dec::NEG_INFINITY);
         // Negative integer with Unicode minus
-        assert_eq!(
-            SciDecimal::from_str("−42").unwrap(),
-            SciDecimal::new(-42, 0)
-        );
+        assert_eq!(Dec::from_str("−42").unwrap(), Dec::new_exact(-42, 0));
         // Negative decimal with Unicode minus
-        assert_eq!(
-            SciDecimal::from_str("−3.14").unwrap(),
-            SciDecimal::new(-314, -2)
-        );
+        assert_eq!(Dec::from_str("−3.14").unwrap(), Dec::new_exact(-314, -2));
         // Scientific notation with negative exponent with Unicode minus sign
-        assert_eq!(
-            SciDecimal::from_str("2e−5").unwrap(),
-            SciDecimal::new(2, -5)
-        );
+        assert_eq!(Dec::from_str("2e−5").unwrap(), Dec::new_exact(2, -5));
         // Infinity with Unicode minus
-        assert_eq!(
-            SciDecimal::from_str("−inf").unwrap(),
-            SciDecimal::NEG_INFINITY
-        );
-        assert_eq!(
-            SciDecimal::from_str("−Inf").unwrap(),
-            SciDecimal::NEG_INFINITY
-        );
-        assert_eq!(
-            SciDecimal::from_str("−infinity").unwrap(),
-            SciDecimal::NEG_INFINITY
-        );
-        assert_eq!(
-            SciDecimal::from_str("−Infinity").unwrap(),
-            SciDecimal::NEG_INFINITY
-        );
-        assert_eq!(
-            SciDecimal::from_str("−∞").unwrap(),
-            SciDecimal::NEG_INFINITY
-        );
+        assert_eq!(Dec::from_str("−inf").unwrap(), Dec::NEG_INFINITY);
+        assert_eq!(Dec::from_str("−Inf").unwrap(), Dec::NEG_INFINITY);
+        assert_eq!(Dec::from_str("−infinity").unwrap(), Dec::NEG_INFINITY);
+        assert_eq!(Dec::from_str("−Infinity").unwrap(), Dec::NEG_INFINITY);
+        assert_eq!(Dec::from_str("−∞").unwrap(), Dec::NEG_INFINITY);
     }
 
     #[test]
     fn from_str_malformed() {
         // Make sure incorrectly formatted strings fail
-        assert!(SciDecimal::from_str("").is_err());
-        assert!(SciDecimal::from_str("-").is_err());
-        assert!(SciDecimal::from_str(".").is_err());
-        assert!(SciDecimal::from_str("-.").is_err());
-        assert!(SciDecimal::from_str("_").is_err());
+        assert!(Dec::from_str("").is_err());
+        assert!(Dec::from_str("-").is_err());
+        assert!(Dec::from_str(".").is_err());
+        assert!(Dec::from_str("-.").is_err());
+        assert!(Dec::from_str("_").is_err());
         // These pass even though they don't match the formal grammar, because
         // they still contain at least one digit
         //assert!(SciDecimal::from_str("_.5").is_err());
         //assert!(SciDecimal::from_str("5._").is_err());
-        assert!(SciDecimal::from_str("-_").is_err());
-        assert!(SciDecimal::from_str("not a number").is_err());
-        assert!(SciDecimal::from_str("x.482").is_err());
-        assert!(SciDecimal::from_str("52.x").is_err());
-        assert!(SciDecimal::from_str("-2.42F-4").is_err());
-        assert!(SciDecimal::from_str("NaNInf").is_err());
-        assert!(SciDecimal::from_str("(5)").is_err());
-        assert!(SciDecimal::from_str("e10").is_err());
-        assert!(SciDecimal::from_str("-inf5").is_err());
+        assert!(Dec::from_str("-_").is_err());
+        assert!(Dec::from_str("not a number").is_err());
+        assert!(Dec::from_str("x.482").is_err());
+        assert!(Dec::from_str("52.x").is_err());
+        assert!(Dec::from_str("-2.42F-4").is_err());
+        assert!(Dec::from_str("NaNInf").is_err());
+        assert!(Dec::from_str("(5)").is_err());
+        assert!(Dec::from_str("e10").is_err());
+        assert!(Dec::from_str("-inf5").is_err());
     }
 
     #[test]
     fn to_positional_string() {
         assert_eq!(
-            SciDecimal::from_str("25e4").unwrap().to_positional_string(),
+            Dec::from_str("25e4").unwrap().to_positional_string(),
             "250000"
         );
         assert_eq!(
-            SciDecimal::from_str("25(2)e4")
-                .unwrap()
-                .to_positional_string(),
+            Dec::from_str("25(2)e4").unwrap().to_positional_string(),
             "250000(20000)"
         );
     }
